@@ -1,8 +1,19 @@
-import pandas as pd
-import matplotlib.pyplot as plt
+from binance.exceptions import (
+    BinanceAPIException,
+    BinanceRequestException
+)
+from requests.exceptions import Timeout, ConnectionError
 from binance.client import Client
+
 from settings import *
 from dataclasses import dataclass
+
+import matplotlib.pyplot as plt
+import pandas as pd
+import numpy as np
+import time
+
+from threading import Lock
 from enum import Enum
 
 
@@ -38,12 +49,12 @@ class TradeResult:
     net_pnl: float
     trade_return: float
     account_impact: float
-    reason: str
+    reason: ExitReason
 
 
 class ConnectBinance:
 
-    TIMEFRAMES = {
+    _TIMEFRAMES = {
         "1s": Client.KLINE_INTERVAL_1SECOND,
     
         "1min": Client.KLINE_INTERVAL_1MINUTE,
@@ -64,41 +75,131 @@ class ConnectBinance:
         "1w": Client.KLINE_INTERVAL_1WEEK,
         "1m": Client.KLINE_INTERVAL_1MONTH,
     }
+
+    _TIMEFRAME_DELTAS = {
+        "1s": pd.Timedelta(seconds=1),
+        "1min": pd.Timedelta(minutes=1),
+        "3min": pd.Timedelta(minutes=3),
+        "5min": pd.Timedelta(minutes=5),
+        "15min": pd.Timedelta(minutes=15),
+        "30min": pd.Timedelta(minutes=30),
+        "1h": pd.Timedelta(hours=1),
+        "2h": pd.Timedelta(hours=2),
+        "4h": pd.Timedelta(hours=4),
+        "6h": pd.Timedelta(hours=6),
+        "8h": pd.Timedelta(hours=8),
+        "1d": pd.Timedelta(days=1),
+        "3d": pd.Timedelta(days=3),
+        "1w": pd.Timedelta(weeks=1),
+    }
+
+    _SYMBOL_CACHE = {}
+
+    _SYMBOL_CACHE_TTL = 3600  # 1 hour
+
+    _SYMBOL_CACHE_LOCK = Lock()
     
-    def __init__(self, currency:str="BTCUSDT", start_time:str="2024-01-01", stop_time:str="2025-01-01", timeframe="1h"):
+    def __init__(self, currency: str = "BTCUSDT", start_time: str = "2024-01-01", stop_time: str = "2025-01-01", timeframe: str = "1h"):
+
         print("🔄️ Downloading Data from Binance ...")
+
         self._ready = False
         self._currency = currency
         self._start_time = start_time
         self._stop_time = stop_time
         self.data = None
-        self._client = Client()
-        if self._check_timeframe(timeframe):
+        self._client_lock = Lock()
+
+        # Step 1: Validate input parameters.
+        if not self._validate_request_parameters():
+            return
+
+        # Step 2: Validate timeframe.
+        if not self._check_timeframe(timeframe):
+            return
+
+        try:
+
+            # Step 3: Validate trading symbol.
+            if not self._validate_symbol():
+                return
+
             self._ready = True
-            self._get_data()
+
+            # Step 4: Download and process data.
+            if not self._get_data():
+                self._ready = False
+                return
+
             self._modify_columns()
-            print("✅ Data downloaded from Binance successfully.")
-        else:
-            print("❌ ERROR: Data was not downloaded.")
+
+            if not self._validate_data():
+                self._ready = False
+                return
+
+            if not self._remove_incomplete_candle():
+                self._ready = False
+                return
+
+            if not self._validate_data():
+                self._ready = False
+                return
+
+            # Step 5: Check missing candles.
+            missing_candles = self._find_missing_candles()
+
+            if not missing_candles.empty:
+                print(
+                    f"⚠️ WARNING: Found {len(missing_candles)} "
+                    "time gaps in the dataset."
+                )
+                print(missing_candles)
+
+            print("✅ Data downloaded successfully.")
+
+        except Exception as error:
+            self._ready = False
+
+            print(
+                f"❌ ERROR: Failed to initialize, download "
+                f"or process data: {error}"
+            )
 
     def _get_data(self):
         if not self._ready:
-            return
-        KLINES = self._client.get_historical_klines(self._currency, interval=self._timeframe, start_str=self._start_time, end_str=self._stop_time)
-        self.data = pd.DataFrame(KLINES, columns=["Open Time",
-                                           "Open", "High", "Low", "Close",
-                                           "Volume",
-                                           "Close Time",
-                                           "Quote Asset Volume",
-                                           "Number of Trades",
-                                           "Taker Buy Base Asset Volume",
-                                           "Taker Buy Quote Asset Volume",
-                                           "Ignore"
-                                     ])
-        
+            return False
+
+        klines = self._fetch_klines()
+
+        if not klines:
+            print("❌ ERROR: Binance returned no data")
+            return False
+
+        columns = [
+            "Open Time",
+            "Open",
+            "High",
+            "Low",
+            "Close",
+            "Volume",
+            "Close Time",
+            "Quote Asset Volume",
+            "Number of Trades",
+            "Taker Buy Base Asset Volume",
+            "Taker Buy Quote Asset Volume",
+            "Ignore"
+        ]
+
+        self.data = pd.DataFrame(klines, columns=columns)
+
+        return True
+
     def _modify_columns(self):
         if not self._ready:
             return
+
+        self.data["Open Time"] = pd.to_numeric(self.data["Open Time"], errors="coerce")
+        self.data["Close Time"] = pd.to_numeric(self.data["Close Time"], errors="coerce")
             
         self.data["Date"] = pd.to_datetime(self.data["Open Time"], unit="ms")
         self.data.index = pd.to_datetime(self.data["Open Time"], unit="ms")
@@ -107,20 +208,408 @@ class ConnectBinance:
             self.data[column] = self.data[column].astype(float)
 
     def _check_timeframe(self, timeframe):
-        if timeframe not in ConnectBinance.TIMEFRAMES:
+        if timeframe not in ConnectBinance._TIMEFRAMES:
             print("❌ ERROR: timeframe is not supported")
             return False
 
-        self._timeframe = ConnectBinance.TIMEFRAMES[timeframe]
+        self._timeframe_label = timeframe
+        self._timeframe = ConnectBinance._TIMEFRAMES[timeframe]
         return True
+
+    def _find_missing_candles(self):
+
+        if self.data is None or len(self.data) < 2:
+            return pd.DataFrame()
+
+        timestamps = self.data.index
+        gaps = []
+
+        for i in range(1, len(timestamps)):
+
+            previous_time = timestamps[i - 1]
+            current_time = timestamps[i]
+
+            if self._timeframe_label == "1m":
+                expected_time = previous_time + pd.DateOffset(months=1)
+            else:
+                expected_time = previous_time + self.timeframe_delta
+
+            if current_time != expected_time:
+
+                gaps.append({
+                    "Previous Candle": previous_time,
+                    "Next Candle": current_time,
+                    "Expected Candle": expected_time,
+                    "Actual Gap": current_time - previous_time
+                })
+
+        return pd.DataFrame(gaps)
+
+    def _validate_data(self):
+
+        if self.data is None or self.data.empty:
+            print("❌ ERROR: No data was received from Binance")
+            return False
+
+        required_columns = [
+            "Open Time",
+            "Open",
+            "High",
+            "Low",
+            "Close",
+            "Volume",
+            "Close Time"
+        ]
+
+        missing_columns = [
+            column for column in required_columns
+            if column not in self.data.columns
+        ]
+
+        if missing_columns:
+            print(f"❌ ERROR: Missing required columns: {missing_columns}")
+            return False
+
+        if not np.isfinite(self.data[required_columns].to_numpy()).all():
+            print("❌ ERROR: Data contains infinite values")
+            return False
+
+        if (self.data[["Open", "High", "Low", "Close"]] <= 0).any().any():
+            print("❌ ERROR: OHLC prices must be positive")
+            return False
+
+        if self.data.index.has_duplicates:
+            print("❌ ERROR: Duplicate timestamps detected")
+            return False
+
+        if not self.data.index.is_monotonic_increasing:
+            print("❌ ERROR: Data is not sorted by time")
+            return False
+
+        if not self._validate_timestamps():
+            return False
+
+        if not self._validate_ohlc():
+            return False
+
+        if not self._filter_requested_range():
+            return False
+
+        return True
+
+    def _validate_ohlc(self):
+
+        invalid_high = self.data["High"] < self.data[["Open", "Close"]].max(axis=1)
+
+        invalid_low = self.data["Low"] > self.data[["Open", "Close"]].min(axis=1)
+
+        invalid_range = self.data["High"] < self.data["Low"]
+
+        invalid_volume = self.data["Volume"] < 0
+
+        invalid_rows = (invalid_high | invalid_low | invalid_range | invalid_volume)
+
+        if invalid_rows.any():
+            print(f"❌ ERROR: Found {invalid_rows.sum()} invalid OHLCV rows")
+            return False
+
+        return True
+
+    def _validate_timestamps(self):
+
+        open_time = self.data["Open Time"]
+        close_time = self.data["Close Time"]
+
+        # Check missing or non-finite timestamps
+        if open_time.isna().any() or close_time.isna().any():
+            print("❌ ERROR: Invalid timestamp values")
+            return False
+
+        if not np.isfinite(open_time).all() or not np.isfinite(close_time).all():
+            print("❌ ERROR: Non-finite timestamp values")
+            return False
+
+        # Check that timestamps are integer milliseconds
+        if ((open_time % 1 != 0).any() or (close_time % 1 != 0).any()):
+            print("❌ ERROR: Timestamps must be integer milliseconds")
+            return False
+
+        # Check Open Time against the DataFrame index
+        expected_open_time = self.data.index.asi8 // 1_000_000
+
+        if not np.array_equal(
+            open_time.to_numpy(dtype=np.int64),
+            expected_open_time
+        ):
+            print("❌ ERROR: Open Time does not match DataFrame index")
+            return False
+
+        # Calculate expected Close Time
+        if self._timeframe_label == "1m":
+            expected_close_time = (
+                self.data.index + pd.DateOffset(months=1)
+                - pd.Timedelta(milliseconds=1)
+            )
+        else:
+            expected_close_time = (
+                self.data.index + self.timeframe_delta
+                - pd.Timedelta(milliseconds=1)
+            )
+
+        expected_close_time = expected_close_time.asi8 // 1_000_000
+
+        if not np.array_equal(
+            close_time.to_numpy(dtype=np.int64),
+            expected_close_time
+        ):
+            print("❌ ERROR: Invalid Close Time values")
+            return False
+
+        return True
+
+    def _validate_request_parameters(self):
+
+        if not isinstance(self._currency, str):
+            print("❌ ERROR: Currency must be a string")
+            return False
+
+        self._currency = self._currency.strip().upper()
+
+        if not self._currency.isalnum():
+            print("❌ ERROR: Invalid currency symbol")
+            return False
+
+        try:
+            start_time = pd.to_datetime(self._start_time, utc=True)
+            stop_time = pd.to_datetime(self._stop_time, utc=True)
+
+        except (ValueError, TypeError):
+            print("❌ ERROR: Invalid start_time or stop_time")
+            return False
+
+        if pd.isna(start_time) or pd.isna(stop_time):
+            print("❌ ERROR: Invalid start_time or stop_time")
+            return False
+
+        if start_time >= stop_time:
+            print("❌ ERROR: start_time must be earlier than stop_time")
+            return False
+
+        return True
+
+    def _validate_symbol(self):
+        current_time = time.monotonic()
+
+        with self._SYMBOL_CACHE_LOCK:
+            cached_data = self._SYMBOL_CACHE.get(self._currency)
+
+            if cached_data is not None:
+                exchange_info, cached_time = cached_data
+
+                if current_time - cached_time < self._SYMBOL_CACHE_TTL:
+                    print(f"ℹ️ Using cached information for {self._currency}")
+                else:
+                    self._SYMBOL_CACHE.pop(self._currency, None)
+                    cached_data = None
+
+        if cached_data is None:
+            try:
+                exchange_info = self._get_client().get_symbol_info(self._currency)
+
+            except (
+                BinanceAPIException,
+                BinanceRequestException,
+                Timeout,
+                ConnectionError
+            ) as error:
+                print(f"❌ ERROR: Failed to validate symbol: {error}")
+                return False
+
+            if exchange_info is None:
+                print(
+                    f"❌ ERROR: Symbol '{self._currency}' "
+                    "does not exist on Binance."
+                )
+                return False
+
+            if not isinstance(exchange_info, dict) or "status" not in exchange_info:
+                print("❌ ERROR: Invalid symbol information received from Binance")
+                return False
+
+            with self._SYMBOL_CACHE_LOCK:
+                self._SYMBOL_CACHE[self._currency] = (
+                    exchange_info,
+                    time.monotonic()
+                )
+
+        if exchange_info["status"] != "TRADING":
+            print(
+                f"❌ ERROR: Symbol '{self._currency}' "
+                f"is not available for trading "
+                f"(status: {exchange_info['status']})."
+            )
+            return False
+
+        return True
+
+    def _filter_requested_range(self):
+
+        try:
+            start_time = pd.to_datetime(self._start_time, utc=True)
+            stop_time = pd.to_datetime(self._stop_time, utc=True)
+
+        except (ValueError, TypeError):
+            print("❌ ERROR: Invalid start_time or stop_time")
+            return False
+
+        if start_time >= stop_time:
+            print("❌ ERROR: start_time must be earlier than stop_time")
+            return False
+
+        open_time = self.data["Open Time"]
+        close_time = self.data["Close Time"]
+
+        open_time_ns = (open_time.to_numpy(dtype=np.int64) * 1_000_000)
+        close_time_ns = (close_time.to_numpy(dtype=np.int64) * 1_000_000)
+
+        valid_rows = (
+            (open_time_ns >= start_time.value)
+            & (close_time_ns < stop_time.value)
+        )
+
+        removed_count = (~valid_rows).sum()
+
+        if removed_count:
+            self.data = self.data.loc[valid_rows].copy()
+            print(
+                f"⚠️ Removed {removed_count} candle(s) outside "
+                "the requested range."
+            )
+
+        if self.data.empty:
+            print("❌ ERROR: No complete candles within requested range")
+            return False
+
+        return True
+
+    def _remove_incomplete_candle(self):
+
+        if self.data is None or self.data.empty:
+            return False
+
+        now_ms = int(pd.Timestamp.now(tz="UTC").timestamp() * 1000)
+
+        incomplete = self.data["Close Time"] >= now_ms
+
+        if incomplete.any():
+
+            first_incomplete = incomplete.to_numpy().argmax()
+
+            removed_count = len(self.data) - first_incomplete
+
+            self.data = self.data.iloc[:first_incomplete].copy()
+
+            print(f"⚠️ Removed {removed_count} incomplete candle(s).")
+
+        if self.data.empty:
+            print("❌ ERROR: No completed candles available")
+            return False
+
+        return True
+
+    def _fetch_klines(self):
+
+        max_retries = 3
+
+        for attempt in range(max_retries + 1):
+
+            try:
+                return self._get_client().get_historical_klines(
+                    self._currency,
+                    interval=self._timeframe,
+                    start_str=self._start_time,
+                    end_str=self._stop_time
+                )
+
+            except BinanceAPIException as error:
+
+                status_code = error.status_code
+
+                # Do not retry permanent API errors or IP bans.
+                if status_code == 418:
+                    print("❌ Binance IP ban detected (HTTP 418).")
+                    return None
+
+                if status_code == 429 or 500 <= status_code < 600:
+                    pass
+                else:
+                    print(
+                        f"❌ Binance API Error: "
+                        f"Code={error.code}, Message={error.message}"
+                    )
+                    return None
+
+                retry_after = None
+
+                if status_code == 429 and error.response is not None:
+                    retry_after = error.response.headers.get("Retry-After")
+
+                try:
+                    delay = float(retry_after)
+                    if delay <= 0:
+                        raise ValueError
+
+                except (TypeError, ValueError):
+                    delay = 2 ** attempt
+
+            except (
+                BinanceRequestException,
+                Timeout,
+                ConnectionError
+            ) as error:
+
+                delay = 2 ** attempt
+
+                print(
+                    f"⚠️ Network error "
+                    f"({attempt + 1}/{max_retries + 1}): {error}"
+                )
+
+            if attempt == max_retries:
+                print("❌ ERROR: Maximum retry attempts reached")
+                return None
+
+            print(f"🔄 Retrying in {delay:.1f} seconds...")
+            time.sleep(delay)
+
+        return None
+
+    def _get_client(self):
+
+        with self._client_lock:
+
+            if not hasattr(self, "_client"):
+                self._client = Client()
+
+            return self._client
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        del state["_client"]
+        state.pop("_client", None)
+        state.pop("_client_lock", None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self._client_lock = Lock()
+    
+    @property
+    def timeframe(self):
+        return self._timeframe_label
+
+    @property
+    def timeframe_delta(self):
+        return self._TIMEFRAME_DELTAS.get(self._timeframe_label)
 
 
 class Strategy:
@@ -139,9 +628,14 @@ class Strategy:
     }
 
     def __init__(self, info:ConnectBinance):
+
         self._data = info.data.copy()
         self._trade_df = None
         self._ready = info._ready
+
+        self._timeframe = info.timeframe
+        self._timeframe_delta = info.timeframe_delta
+
         self._trades_info = []
         self._statistics = dict()
         self.position = None
@@ -187,48 +681,103 @@ class Strategy:
         return True
 
     def _run_backtest(self, margin_portion: float, tp: float, sl: float, commission_rate: float):
-        if len(self._trade_df) < 2:
+
+        if len(self._trade_df) < 3:
             print("❌ ERROR: Not enough data for trading")
-            return
-        
-        prices = self._trade_df[self._price].to_numpy()
+            return False
+
         dates = self._trade_df.index
 
-        for i in range(1, len(self._trade_df)):
+        for i in range(2, len(self._trade_df)):
 
-            current_price = prices[i]
             date = dates[i]
+            open_price = self._trade_df["Open"].iloc[i]
+            signal_is_valid = (self._is_consecutive_candles(i - 1) and self._is_consecutive_candles(i))
+
+            # -----------------------------------------
+            # 1. Manage an existing position
+            # -----------------------------------------
 
             if self.in_position:
-                exit_reason = self._get_exit_signal(i, current_price, tp, sl)
+
+                # Check for a TP/SL gap at Open
+                exit_reason = self._get_open_exit_signal(i, tp, sl)
 
                 if exit_reason:
-                    result = self._close_position(current_price, exit_reason, commission_rate)
+
+                    exit_price = self._get_exit_price(i, exit_reason)
+                    result = self._close_position(exit_price, exit_reason, commission_rate)
                     self._record_trade(result, date)
 
+                else:
+
+                    if signal_is_valid:
+
+                        # Check MA exit signal from the previous completed candle
+                        exit_reason = self._get_ma_exit_signal(i - 1)
+
+                        if exit_reason:
+
+                            result = self._close_position(open_price, exit_reason, commission_rate)
+                            self._record_trade(result, date)
+
+                    if self.in_position:
+
+                        # Check TP/SL during the current candle
+                        exit_reason = self._get_exit_signal(i, tp, sl)
+
+                        if exit_reason:
+                            exit_price = self._get_exit_price(i, exit_reason)
+                            result = self._close_position(exit_price, exit_reason, commission_rate)
+                            self._record_trade(result, date)
+
+            # -----------------------------------------
+            # 2. Open a new position if no position exists
+            # -----------------------------------------
+
             else:
-                signal = self._get_entry_signal(i)
+
+                signal = self._get_entry_signal(i - 1) if signal_is_valid else None
+
                 if signal:
-                    self.position = self._open_position(signal, current_price, margin_portion, commission_rate)
-                    self._record_entry(current_price, date, signal)
 
-            self._update_equity(current_price)
+                    self.position = self._open_position(signal, open_price, margin_portion, commission_rate)
+                    self._record_entry(open_price, date, signal)
 
-        self._trade_df["Equity"] = self._equity_curve
+                    # Check TP/SL during the entry candle
+                    exit_reason = self._get_exit_signal(i, tp, sl)
 
-        # Force-close an open position at the final price
+                    if exit_reason:
+
+                        exit_price = self._get_exit_price(i, exit_reason)
+                        result = self._close_position(exit_price, exit_reason, commission_rate)
+                        self._record_trade(result, date)
+
+            # -----------------------------------------
+            # 3. Update equity at candle Close
+            # -----------------------------------------
+
+            close_price = self._trade_df["Close"].iloc[i]
+
+            self._update_equity(close_price)
+
+        # -----------------------------------------
+        # 4. Force-close any remaining position
+        # -----------------------------------------
+
         if self.in_position:
 
             final_date = dates[-1]
-            final_price = prices[-1]
+            final_price = self._trade_df["Close"].iloc[-1]
 
             result = self._close_position(final_price, ExitReason.FINAL_PRICE, commission_rate)
-
             self._record_trade(result, final_date)
+            self._equity_curve[-1] = self._statistics["capital"]
 
-            self._trade_df.loc[self._trade_df.index[-1], "Equity"] = self._statistics["capital"]
+        self._trade_df["Equity"] = self._equity_curve
 
         self._finalize_backtest()
+        return True
     
     def _open_position(self, side: PositionSide, price: float, margin_portion: float, commission_rate: float):
         margin = self._statistics["capital"] * margin_portion
@@ -352,15 +901,37 @@ class Strategy:
         self._statistics["sl"] = sl
         self._statistics["commission-rate"] = commission_rate
 
-        self._equity_curve.append(initial_capital)
+        self._equity_curve = [initial_capital] * 2
 
         return True
 
     def _finalize_backtest(self):
+
         total_trades = (self._statistics["winning-trade"] + self._statistics["losing-trade"] + self._statistics["breakeven-trade"])
+
+        if total_trades != len(self._trades_info):
+            raise RuntimeError("Trade statistics do not match recorded trades")
+
         initial_capital = self._statistics["initial-capital"]
-        self._statistics["total-return"] = ((self._statistics["capital"] - initial_capital) / initial_capital) * 100 if initial_capital > 0 else 0
+
+        if initial_capital > 0:
+            self._statistics["total-return"] = ((self._statistics["capital"] - initial_capital)/ initial_capital) * 100
+        else:
+            self._statistics["total-return"] = 0
+
         self._statistics["win-rate"] = (self._statistics["winning-trade"] / total_trades) * 100 if total_trades > 0 else 0
+
+    def _is_consecutive_candles(self, i):
+
+        previous_time = self._trade_df.index[i - 1]
+        current_time = self._trade_df.index[i]
+
+        if self._timeframe == "1m":
+            expected_time = previous_time + pd.DateOffset(months=1)
+        else:
+            expected_time = previous_time + self._timeframe_delta
+
+        return current_time == expected_time
 
     @property
     def trades_info(self):
@@ -397,6 +968,12 @@ class Strategy:
             print("❌ ERROR: commission_rate must be between 0 and 1")
             return False
 
+        max_margin_portion = 1 / (1 + commission_rate)
+
+        if margin_portion > max_margin_portion:
+            print(f"❌ ERROR: margin_portion is too high. Maximum allowed is {max_margin_portion:.4f} for the given commission_rate.")
+            return False
+
         return True
 
 
@@ -418,7 +995,8 @@ class MovingAverage(Strategy):
         if not self.__init_backtest(initial_capital, price, windows, tp, sl, commission_rate):
             return False
 
-        self._run_backtest(margin_portion, tp, sl, commission_rate)
+        if not self._run_backtest(margin_portion, tp, sl, commission_rate):
+            return False
         
         print("✅ Trading Finished Successfully.")
 
@@ -449,7 +1027,7 @@ class MovingAverage(Strategy):
                     if f"SMA-{price}-{w}" in self._data.columns:
                         continue
 
-                    self._data[f"SMA-{price}-{w}"] = MovingAverage.__calculate_sma(self._data[price], w)
+                    self._data[f"SMA-{price}-{w}"] = self.__calculate_sma(self._data[price], w)
                     self._sma[price].append(w)
                     self._sma[price].sort()
                     added = True
@@ -460,6 +1038,9 @@ class MovingAverage(Strategy):
         return added
 
     def _get_entry_signal(self, i):
+
+        if not self._is_consecutive_candles(i):
+            return None
 
         short_window = f"SMA-{self._price}-{self._windows[0]}"
         long_window = f"SMA-{self._price}-{self._windows[1]}"
@@ -477,41 +1058,146 @@ class MovingAverage(Strategy):
 
         return None
 
-    def _get_exit_signal(self, i, current_price, tp, sl):
+    def _get_exit_signal(self, i, tp, sl):
+
+        position = self.position
+
+        high = self._trade_df["High"].iloc[i]
+        low = self._trade_df["Low"].iloc[i]
+
+        if position.side == PositionSide.LONG:
+
+            tp_price = position.entry_price * (1 + tp)
+            sl_price = position.entry_price * (1 - sl)
+
+            tp_hit = high >= tp_price
+            sl_hit = low <= sl_price
+
+        else:
+
+            tp_price = position.entry_price * (1 - tp)
+            sl_price = position.entry_price * (1 + sl)
+
+            tp_hit = low <= tp_price
+            sl_hit = high >= sl_price
+
+        # Conservative assumption
+        if sl_hit:
+            return ExitReason.STOP_LOSS
+
+        if tp_hit:
+            return ExitReason.TAKE_PROFIT
+
+        return None  
+
+    def _get_exit_price(self, i, exit_reason):
+
+        position = self.position
+        open_price = self._trade_df["Open"].iloc[i]
+
+        tp = self._statistics["tp"]
+        sl = self._statistics["sl"]
+
+        if position.side == PositionSide.LONG:
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                tp_price = position.entry_price * (1 + tp)
+                return max(open_price, tp_price)
+
+            elif exit_reason == ExitReason.STOP_LOSS:
+                sl_price = position.entry_price * (1 - sl)
+                return min(open_price, sl_price)
+
+        else:
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                tp_price = position.entry_price * (1 - tp)
+                return min(open_price, tp_price)
+
+            elif exit_reason == ExitReason.STOP_LOSS:
+                sl_price = position.entry_price * (1 + sl)
+                return max(open_price, sl_price)
+
+        raise ValueError(f"Unsupported exit reason: {exit_reason}")
+
+    def _get_ma_exit_signal(self, i):
+
+        if not self.in_position:
+            return None
+
+        if not self._is_consecutive_candles(i):
+            return None
 
         position = self.position
 
         short_window = f"SMA-{self._price}-{self._windows[0]}"
         long_window = f"SMA-{self._price}-{self._windows[1]}"
 
-        old_sma_short = self._trade_df[short_window].iloc[i-1]
+        old_sma_short = self._trade_df[short_window].iloc[i - 1]
         new_sma_short = self._trade_df[short_window].iloc[i]
-        old_sma_long = self._trade_df[long_window].iloc[i-1]
+
+        old_sma_long = self._trade_df[long_window].iloc[i - 1]
         new_sma_long = self._trade_df[long_window].iloc[i]
 
         if position.side == PositionSide.LONG:
-
-            if current_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price <= position.entry_price * (1 - sl):
-                return ExitReason.STOP_LOSS
 
             if old_sma_short >= old_sma_long and new_sma_short < new_sma_long:
                 return ExitReason.MAVG_INVERSE_CROSSOVER
 
         else:
 
-            if current_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price >= position.entry_price * (1 + sl):
-                return ExitReason.STOP_LOSS
-
             if old_sma_short <= old_sma_long and new_sma_short > new_sma_long:
                 return ExitReason.MAVG_CROSSOVER
 
-        return None   
+        return None
+
+    def _get_open_exit_signal(self, i, tp, sl):
+
+        position = self.position
+        open_price = self._trade_df["Open"].iloc[i]
+
+        if position.side == PositionSide.LONG:
+
+            tp_price = position.entry_price * (1 + tp)
+            sl_price = position.entry_price * (1 - sl)
+
+            if open_price <= sl_price:
+                return ExitReason.STOP_LOSS
+
+            if open_price >= tp_price:
+                return ExitReason.TAKE_PROFIT
+
+        else:
+
+            tp_price = position.entry_price * (1 - tp)
+            sl_price = position.entry_price * (1 + sl)
+
+            if open_price >= sl_price:
+                return ExitReason.STOP_LOSS
+
+            if open_price <= tp_price:
+                return ExitReason.TAKE_PROFIT
+
+        return None
+
+    def __calculate_sma(self, price, window):
+
+        timestamps = self._data.index
+        previous_timestamps = timestamps.to_series().shift(1)
+
+        if self._timeframe == "1m":
+            expected_timestamps = (previous_timestamps + pd.DateOffset(months=1))
+        else:
+            expected_timestamps = (previous_timestamps + self._timeframe_delta)
+
+        # Identify the beginning of each continuous segment
+        new_segment = timestamps.to_series().ne(expected_timestamps)
+
+        # Assign a unique group ID to each segment
+        groups = new_segment.cumsum()
+
+        # Calculate SMA independently within each segment
+        return price.groupby(groups, sort=False).transform(lambda segment: segment.rolling(window=window).mean())
 
     def __init_backtest(self, initial_capital, price, windows, tp, sl, commission_rate):
 
@@ -579,10 +1265,6 @@ class MovingAverage(Strategy):
     @property
     def sma(self):
         return self._sma
-                    
-    @staticmethod
-    def __calculate_sma(price, window):
-        return price.rolling(window=window).mean()
 
 
 class BollingerBand(Strategy):
