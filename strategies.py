@@ -15,6 +15,9 @@ import time
 
 from threading import Lock
 from enum import Enum
+from math import isfinite
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 
 
 @dataclass
@@ -94,10 +97,17 @@ class ConnectBinance:
     }
 
     _SYMBOL_CACHE = {}
-
+    _SYMBOL_LOCKS = {}
     _SYMBOL_CACHE_TTL = 3600  # 1 hour
-
     _SYMBOL_CACHE_LOCK = Lock()
+
+    _KLINE_REQUEST_DELAY = 0.1
+    _KLINE_REQUEST_SAFETY_MARGIN = 0.02
+    _KLINE_REQUEST_LOCK = Lock()
+
+    _LAST_KLINE_REQUEST_TIME = None
+
+    _MAX_RETRY_DELAY = 60
     
     def __init__(self, currency: str = "BTCUSDT", start_time: str = "2024-01-01", stop_time: str = "2025-01-01", timeframe: str = "1h"):
 
@@ -124,11 +134,8 @@ class ConnectBinance:
             if not self._validate_symbol():
                 return
 
-            self._ready = True
-
             # Step 4: Download and process data.
             if not self._get_data():
-                self._ready = False
                 return
 
             self._modify_columns()
@@ -155,6 +162,7 @@ class ConnectBinance:
                 )
                 print(missing_candles)
 
+            self._ready = True
             print("✅ Data downloaded successfully.")
 
         except Exception as error:
@@ -201,8 +209,8 @@ class ConnectBinance:
         self.data["Open Time"] = pd.to_numeric(self.data["Open Time"], errors="coerce")
         self.data["Close Time"] = pd.to_numeric(self.data["Close Time"], errors="coerce")
             
-        self.data["Date"] = pd.to_datetime(self.data["Open Time"], unit="ms")
-        self.data.index = pd.to_datetime(self.data["Open Time"], unit="ms")
+        self.data["Date"] = pd.to_datetime(self.data["Open Time"], unit="ms", utc=True)
+        self.data.index = self.data["Date"]
         self.data.index.name = "Date"
         for column in ("Open", "High", "Low", "Close", "Volume"):
             self.data[column] = self.data[column].astype(float)
@@ -398,59 +406,112 @@ class ConnectBinance:
         return True
 
     def _validate_symbol(self):
-        current_time = time.monotonic()
 
+        # Register this thread as a user of the symbol lock.
         with self._SYMBOL_CACHE_LOCK:
-            cached_data = self._SYMBOL_CACHE.get(self._currency)
 
-            if cached_data is not None:
-                exchange_info, cached_time = cached_data
+            lock_entry = self._SYMBOL_LOCKS.get(self._currency)
 
-                if current_time - cached_time < self._SYMBOL_CACHE_TTL:
-                    print(f"ℹ️ Using cached information for {self._currency}")
-                else:
-                    self._SYMBOL_CACHE.pop(self._currency, None)
-                    cached_data = None
+            if lock_entry is None:
 
-        if cached_data is None:
-            try:
-                exchange_info = self._get_client().get_symbol_info(self._currency)
+                lock_entry = {
+                    "lock": Lock(),
+                    "users": 0
+                }
 
-            except (
-                BinanceAPIException,
-                BinanceRequestException,
-                Timeout,
-                ConnectionError
-            ) as error:
-                print(f"❌ ERROR: Failed to validate symbol: {error}")
-                return False
+                self._SYMBOL_LOCKS[self._currency] = lock_entry
 
-            if exchange_info is None:
-                print(
-                    f"❌ ERROR: Symbol '{self._currency}' "
-                    "does not exist on Binance."
-                )
-                return False
+            lock_entry["users"] += 1
 
-            if not isinstance(exchange_info, dict) or "status" not in exchange_info:
-                print("❌ ERROR: Invalid symbol information received from Binance")
-                return False
+        try:
 
+            with lock_entry["lock"]:
+
+                current_time = time.monotonic()
+
+                with self._SYMBOL_CACHE_LOCK:
+
+                    cached_data = self._SYMBOL_CACHE.get(self._currency)
+
+                    if cached_data is not None:
+
+                        exchange_info, cached_time = cached_data
+
+                        if current_time - cached_time < self._SYMBOL_CACHE_TTL:
+
+                            print(
+                                f"ℹ️ Using cached information for {self._currency}"
+                            )
+
+                        else:
+                            self._SYMBOL_CACHE.pop(self._currency, None)
+                            cached_data = None
+
+                if cached_data is None:
+
+                    try:
+                        exchange_info = self._get_client().get_symbol_info(
+                            self._currency
+                        )
+
+                    except (
+                        BinanceAPIException,
+                        BinanceRequestException,
+                        Timeout,
+                        ConnectionError
+                    ) as error:
+
+                        print(f"❌ ERROR: Failed to validate symbol: {error}")
+                        return False
+
+                    if exchange_info is None:
+
+                        print(
+                            f"❌ ERROR: Symbol '{self._currency}' "
+                            "does not exist on Binance."
+                        )
+                        return False
+
+                    if (
+                        not isinstance(exchange_info, dict)
+                        or "status" not in exchange_info
+                    ):
+
+                        print(
+                            "❌ ERROR: Invalid symbol information received from Binance"
+                        )
+                        return False
+
+                    with self._SYMBOL_CACHE_LOCK:
+
+                        self._SYMBOL_CACHE[self._currency] = (
+                            exchange_info,
+                            time.monotonic()
+                        )
+
+                if exchange_info["status"] != "TRADING":
+
+                    print(
+                        f"❌ ERROR: Symbol '{self._currency}' "
+                        f"is not available for trading "
+                        f"(status: {exchange_info['status']})."
+                    )
+
+                    return False
+
+                return True
+
+        finally:
+
+            # Unregister this thread.
             with self._SYMBOL_CACHE_LOCK:
-                self._SYMBOL_CACHE[self._currency] = (
-                    exchange_info,
-                    time.monotonic()
-                )
 
-        if exchange_info["status"] != "TRADING":
-            print(
-                f"❌ ERROR: Symbol '{self._currency}' "
-                f"is not available for trading "
-                f"(status: {exchange_info['status']})."
-            )
-            return False
+                lock_entry["users"] -= 1
 
-        return True
+                if lock_entry["users"] == 0:
+
+                    if self._SYMBOL_LOCKS.get(self._currency) is lock_entry:
+                        del self._SYMBOL_LOCKS[self._currency]
 
     def _filter_requested_range(self):
 
@@ -519,17 +580,133 @@ class ConnectBinance:
 
     def _fetch_klines(self):
 
+        start_ms = (
+            pd.to_datetime(self._start_time, utc=True).value // 1_000_000
+        )
+
+        stop_ms = (
+            pd.to_datetime(self._stop_time, utc=True).value // 1_000_000
+        )
+
+        # Binance endTime is inclusive.
+        cursor = start_ms
+        end_ms = stop_ms - 1
+
+        all_klines = []
+
+        while cursor <= end_ms:
+
+            klines = self._request_klines(cursor, end_ms)
+
+            # Request failed.
+            if klines is None:
+                return None
+
+            # No more candles are available.
+            if not klines:
+                break
+
+            if len(klines) > 1000:
+                print("❌ ERROR: Binance returned more than 1000 candles")
+                return None
+
+            # Validate the structure of each kline.
+            if any(
+                not isinstance(kline, (list, tuple)) or len(kline) != 12
+                for kline in klines
+            ):
+                print("❌ ERROR: Invalid kline structure received from Binance")
+                return None
+
+            # Validate timestamps returned in the current batch.
+            try:
+                batch_open_times = [
+                    int(kline[0]) for kline in klines
+                ]
+
+            except (TypeError, ValueError, IndexError):
+                print("❌ ERROR: Invalid kline data received from Binance")
+                return None
+
+            # Check chronological order within the batch.
+            if any(
+                current <= previous
+                for previous, current in zip(
+                    batch_open_times,
+                    batch_open_times[1:]
+                )
+            ):
+                print("❌ ERROR: Unordered or duplicate candles in batch")
+                return None
+
+            # Check the requested upper time boundary.
+            if batch_open_times[-1] > end_ms:
+                print("❌ ERROR: Binance returned candles beyond requested range")
+                return None
+
+            if batch_open_times[0] < cursor:
+                print("❌ ERROR: Binance returned candles before requested range")
+                return None
+
+            # Check chronological order across batches.
+            if all_klines and batch_open_times[0] <= int(all_klines[-1][0]):
+                print("❌ ERROR: Duplicate or overlapping batches detected")
+                return None
+
+            all_klines.extend(klines)
+
+            try:
+                batch_close_times = [
+                    int(kline[6]) for kline in klines
+                ]
+
+            except (TypeError, ValueError, IndexError):
+                print("❌ ERROR: Invalid candle close time")
+                return None
+
+            if any(
+                close_time < open_time
+                for open_time, close_time in zip(
+                    batch_open_times,
+                    batch_close_times
+                )
+            ):
+                print("❌ ERROR: Invalid candle time range")
+                return None
+
+            last_close_time = batch_close_times[-1]
+
+            # Start after the last returned candle.
+            next_cursor = last_close_time + 1
+
+            # Prevent infinite pagination.
+            if next_cursor <= cursor:
+                print("❌ ERROR: Pagination cursor did not advance")
+                return None
+
+            cursor = next_cursor
+
+        return all_klines
+
+    def _request_klines(self, start_ms, stop_ms):
+
         max_retries = 3
 
         for attempt in range(max_retries + 1):
 
             try:
-                return self._get_client().get_historical_klines(
-                    self._currency,
-                    interval=self._timeframe,
-                    start_str=self._start_time,
-                    end_str=self._stop_time
-                )
+
+                with self._KLINE_REQUEST_LOCK:
+
+                    self._wait_for_kline_request_slot()
+
+                    return self._get_client().get_klines(
+                        symbol=self._currency,
+                        interval=self._timeframe,
+                        startTime=start_ms,
+                        endTime=stop_ms,
+                        limit=1000
+                    )
 
             except BinanceAPIException as error:
 
@@ -540,7 +717,7 @@ class ConnectBinance:
                     print("❌ Binance IP ban detected (HTTP 418).")
                     return None
 
-                if status_code == 429 or 500 <= status_code < 600:
+                if status_code in (408, 429) or 500 <= status_code < 600:
                     pass
                 else:
                     print(
@@ -551,15 +728,31 @@ class ConnectBinance:
 
                 retry_after = None
 
-                if status_code == 429 and error.response is not None:
-                    retry_after = error.response.headers.get("Retry-After")
+                if error.response is not None:
+                    headers = getattr(error.response, "headers", None)
 
+                    if headers is not None:
+                        retry_after = headers.get("Retry-After")
                 try:
-                    delay = float(retry_after)
-                    if delay <= 0:
+
+                    try:
+                        delay = float(retry_after)
+
+                    except (TypeError, ValueError):
+
+                        retry_time = parsedate_to_datetime(retry_after)
+
+                        if retry_time.tzinfo is None:
+                            raise ValueError("Retry-After date must be timezone-aware")
+
+                        delay = (
+                            retry_time - datetime.now(timezone.utc)
+                        ).total_seconds()
+
+                    if not isfinite(delay) or delay <= 0:
                         raise ValueError
 
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     delay = 2 ** attempt
 
             except (
@@ -579,6 +772,9 @@ class ConnectBinance:
                 print("❌ ERROR: Maximum retry attempts reached")
                 return None
 
+            # Limit the maximum retry delay.
+            delay = min(delay, self._MAX_RETRY_DELAY)
+
             print(f"🔄 Retrying in {delay:.1f} seconds...")
             time.sleep(delay)
 
@@ -592,6 +788,29 @@ class ConnectBinance:
                 self._client = Client()
 
             return self._client
+
+    def _wait_for_kline_request_slot(self):
+
+        current_time = time.monotonic()
+
+        last_request_time = type(self)._LAST_KLINE_REQUEST_TIME
+
+        if last_request_time is not None:
+
+            elapsed = current_time - last_request_time
+
+            remaining = (
+                self._KLINE_REQUEST_DELAY
+                + self._KLINE_REQUEST_SAFETY_MARGIN
+                - elapsed
+            )
+            if remaining > 0:
+
+                time.sleep(remaining)
+
+                current_time = time.monotonic()
+
+        type(self)._LAST_KLINE_REQUEST_TIME = current_time
 
     def __getstate__(self):
         state = self.__dict__.copy()
