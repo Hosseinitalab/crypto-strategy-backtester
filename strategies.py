@@ -2015,44 +2015,99 @@ class RSI(Strategy):
 
     def trade(self, price:str="Close", margin_portion:float=0.2, window:int=14, initial_capital:int=1000, tp:float=0.05, sl:float=0.02, commission_rate:float=0.001, oversold_level:int=30, overbought_level:int=70):
         
-        print("✨ Start Trading ....")
-        
         if not self.check_inputs(initial_capital, margin_portion, tp, sl, commission_rate):
             return False
+        
+        print("✨ Start Trading ....")
 
         if not self.__init_backtest(initial_capital, price, window, overbought_level, oversold_level, tp, sl, commission_rate):
             return False
 
-        self._run_backtest(margin_portion, tp, sl, commission_rate)
-        
+        if not self._run_backtest(margin_portion, tp, sl, commission_rate):
+            return False
+
         print("✅ Trading Finished Successfully.")
 
-        return True
+        return True        
 
-    def add_rsi(self, price:str="Close", window:int=14):
+    def add_rsi(self, price: str = "Close", window: int = 14):
 
-        if not isinstance(window, int) or window <= 0:
+        if isinstance(window, bool) or not isinstance(window, Integral) or window < 1:
             print("❌ ERROR: window must be a positive integer")
             return False
 
-        if self._ready:
-            if price in self._PRICE_TYPE:
-                delta = self._data[price].diff()
-                gain = delta.where(delta > 0, 0)
-                loss = -delta.where(delta < 0, 0)
-                
-                average_gain = gain.ewm(alpha=1/window, adjust=False).mean()
-                average_loss = loss.ewm(alpha=1/window, adjust=False).mean()
-                
-                rs = average_gain / average_loss
-                rsi = 100 - (100 / (1 + rs))
+        if not self._ready:
+            print("❌ ERROR: Data is not ready")
+            return False
 
-                self._data[f"RSI-{price}-{window}"] = rsi
-                return True
-            
-            print("❌ ERROR: price must be of Close, Open, High or Low")
-        
-        return False
+        if price not in self._PRICE_TYPE:
+            print("❌ ERROR: price must be Close, Open, High or Low")
+            return False
+
+        timestamps = self._data.index
+        previous_timestamps = timestamps.to_series().shift(1)
+
+        if self._timeframe == "1m":
+            expected_timestamps = previous_timestamps + pd.DateOffset(months=1)
+        else:
+            expected_timestamps = previous_timestamps + self._timeframe_delta
+
+        new_segment = timestamps.to_series().ne(expected_timestamps)
+        groups = new_segment.cumsum()
+
+        def calculate_rsi(segment):
+
+            delta = segment.diff()
+
+            gain = delta.clip(lower=0)
+            loss = -delta.clip(upper=0)
+
+            average_gain = gain.copy()
+            average_loss = loss.copy()
+
+            average_gain.iloc[:window] = float("nan")
+            average_loss.iloc[:window] = float("nan")
+
+            if len(segment) > window:
+
+                average_gain.iloc[window] = gain.iloc[1:window + 1].mean()
+                average_loss.iloc[window] = loss.iloc[1:window + 1].mean()
+
+            average_gain = average_gain.ewm(
+                alpha=1 / window,
+                adjust=False
+            ).mean()
+
+            average_loss = average_loss.ewm(
+                alpha=1 / window,
+                adjust=False
+            ).mean()
+
+            rs = average_gain / average_loss
+            rsi = 100 - (100 / (1 + rs))
+
+            # No losses means RSI is 100
+            rsi = rsi.mask(
+                (average_loss == 0) & (average_gain > 0),
+                100
+            )
+
+            # No gains and no losses
+            rsi = rsi.mask(
+                (average_gain == 0) & (average_loss == 0),
+                50
+            )
+
+            return rsi
+
+        rsi = self._data[price].groupby(
+            groups,
+            sort=False
+        ).transform(calculate_rsi)
+
+        self._data[f"RSI-{price}-{window}"] = rsi
+
+        return True
 
     def _get_entry_signal(self, i):
 
@@ -2069,40 +2124,87 @@ class RSI(Strategy):
 
         return None
 
-    def _get_exit_signal(self, i, current_price, tp, sl):
+    def _get_exit_signal(self, i, tp, sl):
 
         position = self.position
 
         rsi_column = f"RSI-{self._price}-{self._window}"
-        current_rsi = self._trade_df.iloc[i][rsi_column]
+        current_rsi = self._trade_df[rsi_column].iloc[i]
+
+        high_price = self._trade_df["High"].iloc[i]
+        low_price = self._trade_df["Low"].iloc[i]
 
         if position.side == PositionSide.LONG:
 
-            if current_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price <= position.entry_price * (1 - sl):
+            if low_price <= position.entry_price * (1 - sl):
                 return ExitReason.STOP_LOSS
+
+            if high_price >= position.entry_price * (1 + tp):
+                return ExitReason.TAKE_PROFIT
 
             if current_rsi >= self._overbought_level:
                 return ExitReason.RSI_OVERBOUGHT
 
         else:
 
-            if current_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price >= position.entry_price * (1 + sl):
+            if high_price >= position.entry_price * (1 + sl):
                 return ExitReason.STOP_LOSS
+
+            if low_price <= position.entry_price * (1 - tp):
+                return ExitReason.TAKE_PROFIT
 
             if current_rsi <= self._oversold_level:
                 return ExitReason.RSI_OVERSOLD
 
-        return None   
-    
-    def __check_rsi(self, price:str, window:int):
-        if f"RSI-{price}-{window}" not in self._data.columns:
-            print(f"❌ ERROR: there is no RSI-{price}-{window}")
+        return None
+
+    def _get_exit_price(self, i, exit_reason):
+
+        row = self._trade_df.iloc[i]
+        position = self.position
+
+        if exit_reason in (
+            ExitReason.RSI_OVERBOUGHT,
+            ExitReason.RSI_OVERSOLD,
+        ):
+            return row["Close"]
+
+        if position.side == PositionSide.LONG:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 - self._statistics["sl"])
+                return min(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 + self._statistics["tp"])
+                return max(row["Open"], target_price)
+
+        else:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 + self._statistics["sl"])
+                return max(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 - self._statistics["tp"])
+                return min(row["Open"], target_price)
+
+        raise ValueError(f"Unsupported exit reason: {exit_reason}")
+
+    def __check_rsi(self, price: str, window: int):
+
+        if isinstance(window, bool) or not isinstance(window, Integral) or window < 1:
+            print("❌ ERROR: window must be a positive integer")
+            return False
+
+        if price not in self._PRICE_TYPE:
+            print("❌ ERROR: price must be Close, Open, High or Low")
+            return False
+
+        rsi_column = f"RSI-{price}-{window}"
+
+        if rsi_column not in self._data.columns:
+            print(f"❌ ERROR: there is no {rsi_column}")
             return False
 
         return True
@@ -2116,12 +2218,22 @@ class RSI(Strategy):
         if not self.__check_rsi(price, window):
             return False
 
-        if not 0 <= oversold_level <= 100:
-            print("❌ ERROR: oversold_level must be between 0 and 100")
+        if (
+            isinstance(oversold_level, bool)
+            or not isinstance(oversold_level, Real)
+            or not isfinite(oversold_level)
+            or not 0 <= oversold_level <= 100
+        ):
+            print("❌ ERROR: oversold_level must be a finite number between 0 and 100")
             return False
 
-        if not 0 <= overbought_level <= 100:
-            print("❌ ERROR: overbought_level must be between 0 and 100")
+        if (
+            isinstance(overbought_level, bool)
+            or not isinstance(overbought_level, Real)
+            or not isfinite(overbought_level)
+            or not 0 <= overbought_level <= 100
+        ):
+            print("❌ ERROR: overbought_level must be a finite number between 0 and 100")
             return False
 
         if overbought_level <= oversold_level:
@@ -2130,9 +2242,11 @@ class RSI(Strategy):
 
         if not self._init_backtest(initial_capital, tp, sl, commission_rate):
             return False
-        
+
         rsi_column = f"RSI-{price}-{window}"
+
         self._trade_df = self._data.dropna(subset=[rsi_column]).copy()
+
         self._price = price
         self._window = window
         self._oversold_level = oversold_level
