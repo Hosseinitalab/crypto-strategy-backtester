@@ -2334,89 +2334,169 @@ class DonchianChannel(Strategy):
     def __init__(self, info:ConnectBinance):
         super().__init__(info)
 
-    def trade(self, price:str="Close", margin_portion:float=0.2, window:int=14, initial_capital:int=1000, tp:float=0.05, sl:float=0.02, commission_rate:float=0.001):
-        
-        print("✨ Start Trading ....")
+    def trade(self, margin_portion:float=0.2, window:int=14, initial_capital:int=1000, tp:float=0.05, sl:float=0.02, commission_rate:float=0.001):
         
         if not self.check_inputs(initial_capital, margin_portion, tp, sl, commission_rate):
             return False
+        
+        print("✨ Start Trading ....")
 
-        if not self.__init_backtest(initial_capital, price, window, tp, sl, commission_rate):
+        if not self.__init_backtest(initial_capital, window, tp, sl, commission_rate):
             return False
 
-        self._run_backtest(margin_portion, tp, sl, commission_rate)
+        if not self._run_backtest(margin_portion, tp, sl, commission_rate):
+            return False        
         
         print("✅ Trading Finished Successfully.")
 
         return True
 
-    def add_channels(self, window:int=14):
+    def add_channels(self, window: int = 14):
 
-        if not isinstance(window, int) or window <= 0:
+        if isinstance(window, bool) or not isinstance(window, Integral) or window <= 0:
             print("❌ ERROR: window must be a positive integer")
             return False
 
-        if self._ready:
+        if not self._ready:
+            print("❌ ERROR: Data is not ready")
+            return False
 
-            upper_band = self._data["High"].rolling(window=window).max()
-            lower_band = self._data["Low"].rolling(window=window).min()
-            middle_band = (upper_band + lower_band) / 2
+        required_columns = {"High", "Low"}
 
-            self._data[f"UpperChannel-{window}"] = upper_band
-            self._data[f"LowerChannel-{window}"] = lower_band
-            self._data[f"MiddleChannel-{window}"] = middle_band
+        if not required_columns.issubset(self._data.columns):
+            missing_columns = required_columns.difference(self._data.columns)
+            print(f"❌ ERROR: Missing required columns: {sorted(missing_columns)}")
+            return False
 
-            return True
+        timestamps = self._data.index
+        previous_timestamps = timestamps.to_series().shift(1)
 
-        return False
+        if self._timeframe == "1m":
+            expected_timestamps = previous_timestamps + pd.DateOffset(months=1)
+        else:
+            expected_timestamps = previous_timestamps + self._timeframe_delta
+
+        new_segment = timestamps.to_series().ne(expected_timestamps)
+        groups = new_segment.cumsum()
+
+        upper_band = self._data["High"].groupby(
+            groups,
+            sort=False
+        ).transform(
+            lambda segment: segment.rolling(window=window).max().shift(1)
+        )
+
+        lower_band = self._data["Low"].groupby(
+            groups,
+            sort=False
+        ).transform(
+            lambda segment: segment.rolling(window=window).min().shift(1)
+        )
+
+        middle_band = (upper_band + lower_band) / 2
+
+        self._data[f"UpperChannel-{window}"] = upper_band
+        self._data[f"LowerChannel-{window}"] = lower_band
+        self._data[f"MiddleChannel-{window}"] = middle_band
+
+        return True
 
     def _get_entry_signal(self, i):
 
         uband = f"UpperChannel-{self._window}"
         lband = f"LowerChannel-{self._window}"
 
-        current_uband = self._trade_df.iloc[i - 1][uband]
-        current_lband = self._trade_df.iloc[i - 1][lband]
-        current_price = self._trade_df.iloc[i][self._price]
+        current_uband = self._trade_df.iloc[i][uband]
+        current_lband = self._trade_df.iloc[i][lband]
+        current_close = self._trade_df.iloc[i]["Close"]
 
-        if current_price > current_uband:
+        if current_close > current_uband:
             return PositionSide.LONG
 
-        if current_price < current_lband:
+        if current_close < current_lband:
             return PositionSide.SHORT
 
         return None
 
-    def _get_exit_signal(self, i, current_price, tp, sl):
+    def _get_exit_signal(self, i, tp, sl):
+
+        if not self.in_position:
+            return None
 
         position = self.position
         mband = f"MiddleChannel-{self._window}"
-        current_mband = self._trade_df.iloc[i - 1][mband]
+
+        high_price = self._trade_df.iloc[i]["High"]
+        low_price = self._trade_df.iloc[i]["Low"]
+        current_mband = self._trade_df.iloc[i][mband]
 
         if position.side == PositionSide.LONG:
 
-            if current_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price <= position.entry_price * (1 - sl):
+            if low_price <= position.entry_price * (1 - sl):
                 return ExitReason.STOP_LOSS
 
-            if current_price < current_mband:
+            if high_price >= position.entry_price * (1 + tp):
+                return ExitReason.TAKE_PROFIT
+
+            if not self._is_consecutive_candles(i):
+                return None
+
+            if self._trade_df.iloc[i]["Close"] < current_mband:
                 return ExitReason.DONCHIAN_MIDDLE_CROSS_DOWN
 
         else:
 
-            if current_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price >= position.entry_price * (1 + sl):
+            if high_price >= position.entry_price * (1 + sl):
                 return ExitReason.STOP_LOSS
 
-            if current_price > current_mband:
+            if low_price <= position.entry_price * (1 - tp):
+                return ExitReason.TAKE_PROFIT
+
+            if not self._is_consecutive_candles(i):
+                return None
+
+            if self._trade_df.iloc[i]["Close"] > current_mband:
                 return ExitReason.DONCHIAN_MIDDLE_CROSS_UP
 
-        return None   
-    
+        return None
+
+    def _get_exit_price(self, i, exit_reason):
+
+        if not self.in_position:
+            raise RuntimeError("Cannot determine exit price without an open position")
+
+        row = self._trade_df.iloc[i]
+        position = self.position
+
+        # Middle Channel exits are confirmed at candle close.
+        if exit_reason in (
+            ExitReason.DONCHIAN_MIDDLE_CROSS_DOWN,
+            ExitReason.DONCHIAN_MIDDLE_CROSS_UP,
+        ):
+            return row["Close"]
+
+        if position.side == PositionSide.LONG:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 - self._statistics["sl"])
+                return min(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 + self._statistics["tp"])
+                return max(row["Open"], target_price)
+
+        else:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 + self._statistics["sl"])
+                return max(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 - self._statistics["tp"])
+                return min(row["Open"], target_price)
+
+        raise ValueError(f"Unsupported exit reason: {exit_reason}")
+
     def __check_channels(self, window:int):
 
         upper_channel = f"UpperChannel-{window}"
@@ -2435,30 +2515,50 @@ class DonchianChannel(Strategy):
             print(f"❌ ERROR: there is no {middle_channel}")
             return False
 
+        channels = self._data[
+            [upper_channel, lower_channel, middle_channel]
+        ]
+
+        if np.isinf(channels.to_numpy()).any():
+            print("❌ ERROR: Channel values contain infinite values")
+            return False
+
         return True
 
-    def __init_backtest(self, initial_capital, price, window, tp, sl, commission_rate):
+    def __init_backtest(self, initial_capital, window, tp, sl, commission_rate):
 
         if not self._ready:
             print("❌ ERROR: Data is not ready")
             return False
 
+        if (
+            isinstance(window, bool)
+            or not isinstance(window, Integral)
+            or window <= 0
+        ):
+            print("❌ ERROR: window must be a positive integer")
+            return False
+
         if not self.__check_channels(window):
             return False
 
-        if price not in self._PRICE_TYPE:
-            print("❌ ERROR: price must be of Close, Open, High or Low")
-            return False
-
-        if not self._init_backtest(initial_capital, tp, sl, commission_rate):
-            return False
-        
         upper_channel = f"UpperChannel-{window}"
         lower_channel = f"LowerChannel-{window}"
         middle_channel = f"MiddleChannel-{window}"
 
-        self._trade_df = self._data.dropna(subset=[upper_channel, lower_channel, middle_channel]).copy()
-        self._price = price
+        trade_df = self._data.dropna(
+            subset=[upper_channel, lower_channel, middle_channel]
+        ).copy()
+
+        if len(trade_df) < 3:
+            print("❌ ERROR: Not enough valid data for backtesting")
+            return False
+
+        if not self._init_backtest(initial_capital, tp, sl, commission_rate):
+            return False
+
+        self._trade_df = trade_df
+        
         self._window = window
 
         self._statistics["window"] = window
