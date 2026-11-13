@@ -29,6 +29,28 @@ class Position:
     margin: float
     entry_commission: float
 
+    def __post_init__(self):
+
+        if not isinstance(self.side, PositionSide):
+            raise TypeError("side must be a PositionSide")
+
+        if not all(
+            isfinite(value) and value > 0
+            for value in (
+                self.entry_price,
+                self.size,
+                self.margin,
+            )
+        ):
+            raise ValueError(
+                "entry_price, size and margin must be finite and greater than zero"
+            )
+
+        if not isfinite(self.entry_commission) or self.entry_commission < 0:
+            raise ValueError(
+                "entry_commission must be finite and non-negative"
+            )
+
     def unrealized_pnl(self, price: float) -> float:
         if self.side == PositionSide.LONG:
             return self.size * (price - self.entry_price)
@@ -36,10 +58,9 @@ class Position:
         return self.size * (self.entry_price - price)
 
     def gross_pnl(self, exit_price: float) -> float:
-        if self.side == PositionSide.LONG:
-            return self.size * exit_price - self.margin
+        return self.unrealized_pnl(exit_price)
 
-        return self.size * (self.entry_price - exit_price)
+    
 
 
 @dataclass
