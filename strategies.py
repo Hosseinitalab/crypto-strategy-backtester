@@ -957,7 +957,12 @@ class Strategy:
 
     def report(self):
 
-        if not self._statistics or self._trade_df is None:
+        if (
+            not self._ready
+            or not self._statistics
+            or self._trade_df is None
+            or "Equity" not in self._trade_df.columns
+        ):
             print("❌ ERROR: No backtest results available")
             return False
 
@@ -968,7 +973,12 @@ class Strategy:
 
     def _report_graph(self):
 
-        if not self._ready or not self._statistics or self._trade_df is None:
+        if (
+            not self._ready
+            or not self._statistics
+            or self._trade_df is None
+            or "Equity" not in self._trade_df.columns
+        ):
             print("❌ ERROR: No backtest results available")
             return False
     
@@ -989,7 +999,12 @@ class Strategy:
 
     def _report_details(self):
 
-        if not self._ready or not self._statistics:
+        if (
+            not self._ready
+            or not self._statistics
+            or self._trade_df is None
+            or "Equity" not in self._trade_df.columns
+        ):
             print("❌ ERROR: Backtest results are not available")
             return False
             
@@ -1238,22 +1253,74 @@ class Strategy:
         self._equity_curve = [initial_capital] * 2
 
         return True
-
+    
     def _finalize_backtest(self):
 
-        total_trades = (self._statistics["winning-trade"] + self._statistics["losing-trade"] + self._statistics["breakeven-trade"])
+        if self.in_position:
+            raise RuntimeError("Cannot finalize backtest with an open position")
+
+        counter_keys = (
+            "total-trade",
+            "winning-trade",
+            "losing-trade",
+            "breakeven-trade"
+        )
+
+        # Validate trade counters.
+        if any(
+            isinstance(self._statistics[key], bool)
+            or not isinstance(self._statistics[key], Integral)
+            for key in counter_keys
+        ):
+            raise RuntimeError("Trade counters must be integers")
+
+        if any(
+            self._statistics[key] < 0
+            for key in counter_keys
+        ):
+            raise RuntimeError("Trade counters cannot be negative")
+
+        # Calculate total trades.
+        total_trades = (
+            self._statistics["winning-trade"]
+            + self._statistics["losing-trade"]
+            + self._statistics["breakeven-trade"]
+        )
+
+        # Validate trade statistics.
+        if total_trades != self._statistics["total-trade"]:
+            raise RuntimeError("Total trade count does not match trade outcomes")
 
         if total_trades != len(self._trades_info):
             raise RuntimeError("Trade statistics do not match recorded trades")
 
+        # Validate initial capital.
         initial_capital = self._statistics["initial-capital"]
 
-        if initial_capital > 0:
-            self._statistics["total-return"] = ((self._statistics["capital"] - initial_capital)/ initial_capital) * 100
-        else:
-            self._statistics["total-return"] = 0
+        if initial_capital <= 0:
+            raise RuntimeError("Initial capital must be positive")
 
-        self._statistics["win-rate"] = (self._statistics["winning-trade"] / total_trades) * 100 if total_trades > 0 else 0
+        # Validate final capital.
+        final_capital = self._statistics["capital"]
+
+        if (
+            isinstance(final_capital, bool)
+            or not isinstance(final_capital, Real)
+            or not isfinite(final_capital)
+            or final_capital <= 0
+        ):
+            raise RuntimeError("Final capital must be a finite positive number")
+
+        # Calculate final performance metrics.
+        self._statistics["total-return"] = (
+            (final_capital - initial_capital) / initial_capital
+        ) * 100
+
+        self._statistics["win-rate"] = (
+            (self._statistics["winning-trade"] / total_trades) * 100
+            if total_trades > 0
+            else 0
+        )
 
     def _is_consecutive_candles(self, i):
 
@@ -2408,16 +2475,17 @@ class MACD(Strategy):
 
     def trade(self, price:str="Close", slow_ema:int=26, fast_ema:int=12, signal_ema:int=9, margin_portion:float=0.2, initial_capital:int=1000, tp:float=0.05, sl:float=0.02, commission_rate:float=0.001):
         
-        print("✨ Start Trading ....")
-        
         if not self.check_inputs(initial_capital, margin_portion, tp, sl, commission_rate):
             return False
+        
+        print("✨ Start Trading ....")
 
         if not self.__init_backtest(initial_capital, price, slow_ema, fast_ema, signal_ema, tp, sl, commission_rate):
             return False
 
-        self._run_backtest(margin_portion, tp, sl, commission_rate)
-        
+        if not self._run_backtest(margin_portion, tp, sl, commission_rate):
+            return False
+
         print("✅ Trading Finished Successfully.")
 
         return True
@@ -2437,37 +2505,78 @@ class MACD(Strategy):
 
         return None
 
-    def _get_exit_signal(self, i, current_price, tp, sl):
-
+    def _get_exit_signal(self, i, tp, sl):
         position = self.position
+
         new_signal = self._trade_df.iloc[i]["Signal"]
         old_signal = self._trade_df.iloc[i - 1]["Signal"]
         new_macd = self._trade_df.iloc[i]["MACD"]
         old_macd = self._trade_df.iloc[i - 1]["MACD"]
 
+        high_price = self._trade_df["High"].iloc[i]
+        low_price = self._trade_df["Low"].iloc[i]
+
         if position.side == PositionSide.LONG:
-
-            if current_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price <= position.entry_price * (1 - sl):
+            if low_price <= position.entry_price * (1 - sl):
                 return ExitReason.STOP_LOSS
 
-            if old_signal <= old_macd and new_signal > new_macd:
+            if high_price >= position.entry_price * (1 + tp):
+                return ExitReason.TAKE_PROFIT
+
+            if not self._is_consecutive_candles(i):
+                return None
+
+            if old_macd >= old_signal and new_macd < new_signal:
                 return ExitReason.MACD_CROSS_DOWN
 
         else:
-
-            if current_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price >= position.entry_price * (1 + sl):
+            if high_price >= position.entry_price * (1 + sl):
                 return ExitReason.STOP_LOSS
 
-            if old_signal >= old_macd and new_signal < new_macd:
+            if low_price <= position.entry_price * (1 - tp):
+                return ExitReason.TAKE_PROFIT
+
+            if not self._is_consecutive_candles(i):
+                return None
+
+            if old_macd <= old_signal and new_macd > new_signal:
                 return ExitReason.MACD_CROSS_UP
 
-        return None   
+        return None
+
+    def _get_exit_price(self, i, exit_reason):
+
+        row = self._trade_df.iloc[i]
+        position = self.position
+
+        # MACD crossover exits are confirmed at the candle close.
+        if exit_reason in (
+            ExitReason.MACD_CROSS_DOWN,
+            ExitReason.MACD_CROSS_UP,
+        ):
+            return row["Close"]
+
+        if position.side == PositionSide.LONG:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 - self._statistics["sl"])
+                return min(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 + self._statistics["tp"])
+                return max(row["Open"], target_price)
+
+        else:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 + self._statistics["sl"])
+                return max(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 - self._statistics["tp"])
+                return min(row["Open"], target_price)
+
+        raise ValueError(f"Unsupported exit reason: {exit_reason}")
 
     def __init_backtest(self, initial_capital, price, slow_ema, fast_ema, signal_ema, tp, sl, commission_rate):
 
@@ -2479,33 +2588,38 @@ class MACD(Strategy):
             print("❌ ERROR: price must be of Close, Open, High or Low")
             return False
 
-        if not self.__add_macd(price, slow_ema, fast_ema, signal_ema):
+        if not self.__validate_macd_parameters(slow_ema, fast_ema, signal_ema):
             return False
 
         if not self._init_backtest(initial_capital, tp, sl, commission_rate):
             return False
-        
-        self._trade_df = self._data.dropna(subset=["MACD", "Signal"]).copy()
+
+        if not self.__add_macd(price, slow_ema, fast_ema, signal_ema):
+            return False
+
+        self._trade_df = self._data.dropna(
+            subset=["MACD", "Signal"]
+        ).copy()
+
         self._price = price
 
         self._statistics["fast ema"] = fast_ema
         self._statistics["slow ema"] = slow_ema
         self._statistics["signal ema"] = signal_ema
 
-
         return True
 
-    def __add_macd(self, price, slow_ema, fast_ema, signal_ema):
+    def __validate_macd_parameters(self, slow_ema, fast_ema, signal_ema):
 
-        if not isinstance(slow_ema, int) or slow_ema <= 0:
+        if isinstance(slow_ema, bool) or not isinstance(slow_ema, Integral) or slow_ema <= 0:
             print("❌ ERROR: slow_ema must be a positive integer")
             return False
 
-        if not isinstance(fast_ema, int) or fast_ema <= 0:
+        if isinstance(fast_ema, bool) or not isinstance(fast_ema, Integral) or fast_ema <= 0:
             print("❌ ERROR: fast_ema must be a positive integer")
             return False
 
-        if not isinstance(signal_ema, int) or signal_ema <= 0:
+        if isinstance(signal_ema, bool) or not isinstance(signal_ema, Integral) or signal_ema <= 0:
             print("❌ ERROR: signal_ema must be a positive integer")
             return False
 
@@ -2513,14 +2627,70 @@ class MACD(Strategy):
             print("❌ ERROR: fast_ema must be smaller than slow_ema")
             return False
 
+        return True
 
-        fast = self._data[price].ewm(span=fast_ema, adjust=False).mean()
-        slow = self._data[price].ewm(span=slow_ema, adjust=False).mean()
+    def __add_macd(self, price, slow_ema, fast_ema, signal_ema):
+
+        if not self.__validate_macd_parameters(slow_ema, fast_ema, signal_ema):
+            return False
+
+        timestamps = self._data.index
+        previous_timestamps = timestamps.to_series().shift(1)
+
+        if self._timeframe == "1m":
+            expected_timestamps = previous_timestamps + pd.DateOffset(months=1)
+        else:
+            expected_timestamps = previous_timestamps + self._timeframe_delta
+
+        new_segment = timestamps.to_series().ne(expected_timestamps)
+        groups = new_segment.cumsum()
+
+        fast = self._data[price].groupby(
+            groups,
+            sort=False
+        ).transform(
+            lambda segment: segment.ewm(
+                span=fast_ema,
+                adjust=False
+            ).mean()
+        )
+
+        slow = self._data[price].groupby(
+            groups,
+            sort=False
+        ).transform(
+            lambda segment: segment.ewm(
+                span=slow_ema,
+                adjust=False
+            ).mean()
+        )
+
         macd = fast - slow
-        signal = macd.ewm(span=signal_ema, adjust=False).mean()
 
-        self._data[f"MACD"] = macd
-        self._data[f"Signal"] = signal
+        signal = macd.groupby(
+            groups,
+            sort=False
+        ).transform(
+            lambda segment: segment.ewm(
+                span=signal_ema,
+                adjust=False
+            ).mean()
+        )
+
+        warmup = 5 * max(fast_ema, slow_ema, signal_ema)
+
+        segment_positions = groups.groupby(
+            groups,
+            sort=False
+        ).cumcount()
+
+        warmup_mask = segment_positions < warmup
+
+        macd = macd.mask(warmup_mask)
+        signal = signal.mask(warmup_mask)
+
+        self._data["MACD"] = macd
+        self._data["Signal"] = signal
 
         return True
 
