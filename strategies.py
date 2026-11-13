@@ -2804,16 +2804,17 @@ class Hybrid(Strategy):
 
     def trade(self, price:str="Close", rsi_threshold:int=50, rsi_window:int=14, slow_ema:int=26, fast_ema:int=12, signal_ema:int=9, ema_window:int=50, margin_portion:float=0.2, initial_capital:int=1000, tp:float=0.05, sl:float=0.02, commission_rate:float=0.001):
         
-        print("✨ Start Trading ....")
-        
         if not self.check_inputs(initial_capital, margin_portion, tp, sl, commission_rate):
             return False
+        
+        print("✨ Start Trading ....")
 
         if not self.__init_backtest(initial_capital, price, rsi_window, rsi_threshold, ema_window, slow_ema, fast_ema, signal_ema, tp, sl, commission_rate):
             return False
 
-        self._run_backtest(margin_portion, tp, sl, commission_rate)
-        
+        if not self._run_backtest(margin_portion, tp, sl, commission_rate):
+            return False      
+          
         print("✅ Trading Finished Successfully.")
 
         return True
@@ -2837,37 +2838,86 @@ class Hybrid(Strategy):
 
         return None
 
-    def _get_exit_signal(self, i, current_price, tp, sl):
+    def _get_exit_signal(self, i, tp, sl):
+
+        if not self.in_position:
+            return None
 
         position = self.position
-        new_signal = self._trade_df.iloc[i]["Signal"]
-        old_signal = self._trade_df.iloc[i - 1]["Signal"]
-        new_macd = self._trade_df.iloc[i]["MACD"]
-        old_macd = self._trade_df.iloc[i - 1]["MACD"]
+
+        high_price = self._trade_df.iloc[i]["High"]
+        low_price = self._trade_df.iloc[i]["Low"]
 
         if position.side == PositionSide.LONG:
 
-            if current_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price <= position.entry_price * (1 - sl):
+            if low_price <= position.entry_price * (1 - sl):
                 return ExitReason.STOP_LOSS
 
-            if old_signal <= old_macd and new_signal > new_macd:
+            if high_price >= position.entry_price * (1 + tp):
+                return ExitReason.TAKE_PROFIT
+
+        else:
+
+            if high_price >= position.entry_price * (1 + sl):
+                return ExitReason.STOP_LOSS
+
+            if low_price <= position.entry_price * (1 - tp):
+                return ExitReason.TAKE_PROFIT
+
+        return None
+
+    def _get_ma_exit_signal(self, i):
+
+        if not self.in_position:
+            return None
+
+        new_signal = self._trade_df.iloc[i]["Signal"]
+        old_signal = self._trade_df.iloc[i - 1]["Signal"]
+
+        new_macd = self._trade_df.iloc[i]["MACD"]
+        old_macd = self._trade_df.iloc[i - 1]["MACD"]
+
+        if self.position.side == PositionSide.LONG:
+
+            if old_macd >= old_signal and new_macd < new_signal:
                 return ExitReason.MACD_CROSS_DOWN
 
         else:
 
-            if current_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price >= position.entry_price * (1 + sl):
-                return ExitReason.STOP_LOSS
-
-            if old_signal >= old_macd and new_signal < new_macd:
+            if old_macd <= old_signal and new_macd > new_signal:
                 return ExitReason.MACD_CROSS_UP
 
-        return None   
+        return None
+
+    def _get_exit_price(self, i, exit_reason):
+
+        if not self.in_position:
+            raise RuntimeError("Cannot determine exit price without an open position")
+
+        row = self._trade_df.iloc[i]
+        position = self.position
+
+        if position.side == PositionSide.LONG:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 - self._statistics["sl"])
+                return min(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 + self._statistics["tp"])
+                return max(row["Open"], target_price)
+
+        else:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 + self._statistics["sl"])
+                return max(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 - self._statistics["tp"])
+                return min(row["Open"], target_price)
+
+        raise ValueError(f"Unsupported exit reason: {exit_reason}")
 
     def __init_backtest(self, initial_capital, price, rsi_window, rsi_threshold, ema_window, slow_ema, fast_ema, signal_ema, tp, sl, commission_rate):
 
@@ -2914,22 +2964,21 @@ class Hybrid(Strategy):
 
     def __add_macd(self, price, slow_ema, fast_ema, signal_ema):
 
-        if not isinstance(slow_ema, int) or slow_ema <= 0:
+        if isinstance(slow_ema, bool) or not isinstance(slow_ema, Integral) or slow_ema <= 0:
             print("❌ ERROR: slow_ema must be a positive integer")
             return False
 
-        if not isinstance(fast_ema, int) or fast_ema <= 0:
+        if isinstance(fast_ema, bool) or not isinstance(fast_ema, Integral) or fast_ema <= 0:
             print("❌ ERROR: fast_ema must be a positive integer")
             return False
 
-        if not isinstance(signal_ema, int) or signal_ema <= 0:
+        if isinstance(signal_ema, bool) or not isinstance(signal_ema, Integral) or signal_ema <= 0:
             print("❌ ERROR: signal_ema must be a positive integer")
             return False
 
         if fast_ema >= slow_ema:
             print("❌ ERROR: fast_ema must be smaller than slow_ema")
             return False
-
 
         fast = self._data[price].ewm(span=fast_ema, adjust=False).mean()
         slow = self._data[price].ewm(span=slow_ema, adjust=False).mean()
@@ -2943,7 +2992,7 @@ class Hybrid(Strategy):
 
     def __add_rsi(self, price, rsi_window):
 
-        if not isinstance(rsi_window, int) or rsi_window <= 0:
+        if isinstance(rsi_window, bool) or not isinstance(rsi_window, Integral) or rsi_window <= 0:
             print("❌ ERROR: rsi_window must be a positive integer")
             return False
 
@@ -2955,8 +3004,14 @@ class Hybrid(Strategy):
             average_gain = gain.ewm(alpha=1/rsi_window, adjust=False).mean()
             average_loss = loss.ewm(alpha=1/rsi_window, adjust=False).mean()
             
-            rs = average_gain / average_loss
+            rs = average_gain.div(average_loss)
+
             rsi = 100 - (100 / (1 + rs))
+
+            rsi = rsi.mask(
+                (average_gain == 0) & (average_loss == 0),
+                50.0
+            )
 
             self._data[f"RSI-{rsi_window}"] = rsi
 
@@ -2968,7 +3023,7 @@ class Hybrid(Strategy):
 
     def __add_ema(self, price, ema_window):
 
-        if not isinstance(ema_window, int) or ema_window <= 0:
+        if isinstance(ema_window, bool) or not isinstance(ema_window, Integral) or ema_window <= 0:
             print("❌ ERROR: ema_window must be a positive integer")
             return False
 
