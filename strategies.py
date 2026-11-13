@@ -1256,7 +1256,7 @@ class Strategy:
 
     @property
     def statistics(self):
-        return self._statistics
+        return self._statistics.copy()
     
     @property
     def in_position(self):
@@ -1264,6 +1264,25 @@ class Strategy:
 
     @staticmethod
     def check_inputs(initial_capital, margin_portion, tp, sl, commission_rate):
+        
+        values = {
+            "initial_capital": initial_capital,
+            "margin_portion": margin_portion,
+            "tp": tp,
+            "sl": sl,
+            "commission_rate": commission_rate
+        }
+
+        for name, value in values.items():
+
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, Real)
+                or not isfinite(value)
+            ):
+                print(f"❌ ERROR: {name} must be a finite number")
+                return False
+        
         if not 0 < margin_portion <= 1:
             print("❌ ERROR: margin_portion must be between 0 and 1")
             return False
@@ -1280,7 +1299,7 @@ class Strategy:
             print("❌ ERROR: sl must be between 0 and 1")
             return False
 
-        if not 0 < commission_rate < 1:
+        if not 0 <= commission_rate < 1:
             print("❌ ERROR: commission_rate must be between 0 and 1")
             return False
 
@@ -1303,10 +1322,11 @@ class MovingAverage(Strategy):
         
     def trade(self, price:str, windows:tuple[int, int], margin_portion:float=0.2, initial_capital:int=1000, tp:float=0.05, sl:float=0.02, commission_rate:float=0.001):
         
-        print("✨ Start Trading ....")
 
         if not self.check_inputs(initial_capital, margin_portion, tp, sl, commission_rate):
             return False
+        
+        print("✨ Start Trading ....")
         
         if not self.__init_backtest(initial_capital, price, windows, tp, sl, commission_rate):
             return False
@@ -1325,38 +1345,77 @@ class MovingAverage(Strategy):
 
         if not self._ready:
             return False
+        
+        # Validate the entire input before modifying _data.
+        for price, window_list in sma_list.items():
+
+            if price not in self._PRICE_TYPE:
+                print(f"❌ ERROR: Unsupported price type: {price}")
+                return False
+
+            if not isinstance(window_list, (list, tuple)):
+                print(f"❌ ERROR: Windows for {price} must be a list or tuple")
+                return False
+
+            for window in window_list:
+
+                if isinstance(window, bool) or (
+                    isinstance(window, Real) and not float(window).is_integer()
+                ):
+                    print(f"❌ ERROR: Invalid SMA window: {window}")
+                    return False
+
+                try:
+                    w = int(window)
+                except (TypeError, ValueError, OverflowError):
+                    print(f"❌ ERROR: Invalid SMA window: {window}")
+                    return False
+
+                if w <= 0:
+                    print(f"❌ ERROR: Window must be greater than zero: {window}")
+                    return False
 
         added = False
 
         for price, window_list in sma_list.items():
-            if price not in self._PRICE_TYPE:
-                print("❌ ERROR: Unsupported price type: Something")
-                return False
-            
+
             for window in window_list:
-                try:
-                    w = int(window)
-                    if w <= 0:
-                        print("❌ ERROR: Window must be greater than Zero")
-                        return False
-                    
-                    if f"SMA-{price}-{w}" in self._data.columns:
-                        continue
 
-                    self._data[f"SMA-{price}-{w}"] = self.__calculate_sma(self._data[price], w)
-                    self._sma[price].append(w)
-                    self._sma[price].sort()
-                    added = True
+                w = int(window)
 
-                except (TypeError, ValueError):
+                if f"SMA-{price}-{w}" in self._data.columns:
                     continue
 
+                pending_sma = {}
+
+                for price, window_list in sma_list.items():
+
+                    for window in window_list:
+
+                        w = int(window)
+                        column = f"SMA-{price}-{w}"
+
+                        if column in self._data.columns:
+                            continue
+
+                        pending_sma[column] = (
+                            price,
+                            w,
+                            self.__calculate_sma(self._data[price], w)
+                        )
+
+                for column, (price, window, values) in pending_sma.items():
+
+                    self._data[column] = values
+
+                    self._sma[price].append(window)
+                    self._sma[price].sort()
+
+                added = bool(pending_sma)
+                
         return added
 
     def _get_entry_signal(self, i):
-
-        if not self._is_consecutive_candles(i):
-            return None
 
         short_window = f"SMA-{self._price}-{self._windows[0]}"
         long_window = f"SMA-{self._price}-{self._windows[1]}"
@@ -1441,9 +1500,6 @@ class MovingAverage(Strategy):
         if not self.in_position:
             return None
 
-        if not self._is_consecutive_candles(i):
-            return None
-
         position = self.position
 
         short_window = f"SMA-{self._price}-{self._windows[0]}"
@@ -1501,7 +1557,7 @@ class MovingAverage(Strategy):
         timestamps = self._data.index
         previous_timestamps = timestamps.to_series().shift(1)
 
-        if self._timeframe == "1m":
+        if self._timeframe_label == "1m":
             expected_timestamps = (previous_timestamps + pd.DateOffset(months=1))
         else:
             expected_timestamps = (previous_timestamps + self._timeframe_delta)
@@ -1527,23 +1583,23 @@ class MovingAverage(Strategy):
         if not self._init_backtest(initial_capital, tp, sl, commission_rate):
             return False
 
-        short_window, long_window = sorted(windows)
         sma_short = f"SMA-{price}-{short_window}"
         sma_long = f"SMA-{price}-{long_window}"
 
         self._trade_df = self._data.dropna(subset=[sma_short, sma_long]).copy()
+        self._windows = sorted(windows)
+        short_window, long_window = self._windows  
 
         self._price = price
-        self._windows = sorted(windows)
-
         self._statistics["crossover"] = f"{price} {short_window}-{long_window}"
 
         return True
         
     def __test_crossover(self, price:str, windows:tuple[int, int]):
-        if price not in self._PRICE_TYPE:
-            print("❌ ERROR: prediction failed. crossover-type must be of Low, High, Open or Close")
-            return False 
+        
+        if not isinstance(price, str) or price not in self._PRICE_TYPE:
+            print("❌ ERROR: Price must be one of Low, High, Open or Close")
+            return False
 
         if not isinstance(windows, tuple):
             print("❌ ERROR: windows must be a tuple")
@@ -1551,6 +1607,20 @@ class MovingAverage(Strategy):
 
         if len(windows) != 2:
             print("❌ ERROR: prediction failed. crossover must have 2 elements")
+            return False
+
+        if windows[0] == windows[1]:
+            print("❌ ERROR: SMA windows must be different")
+            return False
+
+        if not all(
+            isinstance(window, Real)
+            and not isinstance(window, bool)
+            and float(window).is_integer()
+            and window > 0
+            for window in windows
+        ):
+            print("❌ ERROR: Windows must be positive integers")
             return False
 
         short_window, long_window = sorted(windows)
@@ -1565,14 +1635,6 @@ class MovingAverage(Strategy):
             print(f"❌ ERROR: {long_column} does not exist")
             return False
 
-        if short_window <= 0 or long_window <= 0:
-            print("❌ ERROR: SMA must be greater than Zero")
-            return False
-
-        if short_window == long_window:
-            print("❌ ERROR: SMA windows must be different")
-            return False
-
         return True
 
     def __init_sma(self):
@@ -1580,7 +1642,10 @@ class MovingAverage(Strategy):
 
     @property
     def sma(self):
-        return self._sma
+        return {
+            price: windows.copy()
+            for price, windows in self._sma.items()
+        }
 
 
 class BollingerBand(Strategy):
