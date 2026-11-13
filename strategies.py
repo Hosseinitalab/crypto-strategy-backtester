@@ -196,7 +196,7 @@ class ConnectBinance:
 
     _MAX_RETRY_DELAY = 60
     
-    def __init__(self, currency: str = "BTCUSDT", start_time: str = "2024-01-01", stop_time: str = "2025-01-01", timeframe: str = "1h"):
+    def __init__(self, currency: str = "BTCUSDT", start_time: str = "2024-01-01", stop_time: str = "2025-01-01", timeframe: str = "1h", warmup_candles: int = 250):
 
         print("🔄️ Downloading Data from Binance ...")
 
@@ -205,6 +205,10 @@ class ConnectBinance:
         self._start_time = start_time
         self._stop_time = stop_time
         self.data = None
+        self.indicator_data = None
+        self._warmup_candles = warmup_candles
+        self._requested_start = None
+        self._requested_stop = None
         self._client_lock = Lock()
 
         # Step 1: Validate input parameters.
@@ -383,8 +387,8 @@ class ConnectBinance:
         if not self._validate_ohlc():
             return False
 
-        if not self._filter_requested_range():
-            return False
+        if self.indicator_data is None:
+            self.indicator_data = self.data.copy()
 
         return True
 
@@ -460,6 +464,14 @@ class ConnectBinance:
 
     def _validate_request_parameters(self):
 
+        if (
+            isinstance(self._warmup_candles, bool)
+            or not isinstance(self._warmup_candles, Integral)
+            or self._warmup_candles < 0
+        ):
+            print("❌ ERROR: warmup_candles must be a non-negative integer")
+            return False
+
         if not isinstance(self._currency, str):
             print("❌ ERROR: Currency must be a string")
             return False
@@ -485,6 +497,9 @@ class ConnectBinance:
         if start_time >= stop_time:
             print("❌ ERROR: start_time must be earlier than stop_time")
             return False
+
+        self._requested_start = start_time
+        self._requested_stop = stop_time
 
         return True
 
@@ -596,76 +611,65 @@ class ConnectBinance:
                     if self._SYMBOL_LOCKS.get(self._currency) is lock_entry:
                         del self._SYMBOL_LOCKS[self._currency]
 
-    def _filter_requested_range(self):
-
-        try:
-            start_time = pd.to_datetime(self._start_time, utc=True)
-            stop_time = pd.to_datetime(self._stop_time, utc=True)
-
-        except (ValueError, TypeError):
-            print("❌ ERROR: Invalid start_time or stop_time")
-            return False
-
-        if start_time >= stop_time:
-            print("❌ ERROR: start_time must be earlier than stop_time")
-            return False
-
-        open_time = self.data["Open Time"]
-        close_time = self.data["Close Time"]
-
-        open_time_ns = (open_time.to_numpy(dtype=np.int64) * 1_000_000)
-        close_time_ns = (close_time.to_numpy(dtype=np.int64) * 1_000_000)
-
-        valid_rows = (
-            (open_time_ns >= start_time.value)
-            & (close_time_ns < stop_time.value)
-        )
-
-        removed_count = (~valid_rows).sum()
-
-        if removed_count:
-            self.data = self.data.loc[valid_rows].copy()
-            print(
-                f"⚠️ Removed {removed_count} candle(s) outside "
-                "the requested range."
-            )
-
-        if self.data.empty:
-            print("❌ ERROR: No complete candles within requested range")
-            return False
-
-        return True
-
     def _remove_incomplete_candle(self):
 
-        if self.data is None or self.data.empty:
+        if self.indicator_data is None or self.indicator_data.empty:
+            print("❌ ERROR: No indicator data available")
             return False
 
         now_ms = int(pd.Timestamp.now(tz="UTC").timestamp() * 1000)
 
-        incomplete = self.data["Close Time"] >= now_ms
+        incomplete = self.indicator_data["Close Time"] >= now_ms
 
         if incomplete.any():
 
             first_incomplete = incomplete.to_numpy().argmax()
 
-            removed_count = len(self.data) - first_incomplete
+            removed_count = len(self.indicator_data) - first_incomplete
 
-            self.data = self.data.iloc[:first_incomplete].copy()
+            self.indicator_data = (
+                self.indicator_data.iloc[:first_incomplete].copy()
+            )
 
             print(f"⚠️ Removed {removed_count} incomplete candle(s).")
 
-        if self.data.empty:
+        if self.indicator_data.empty:
             print("❌ ERROR: No completed candles available")
+            return False
+
+        self.data = self.indicator_data.loc[
+            (
+                self.indicator_data["Open Time"] >= self._requested_start
+            )
+            & (
+                self.indicator_data["Close Time"] < self._requested_stop
+            )
+        ].copy()
+
+        if self.data.empty:
+            print("❌ ERROR: No completed candles within requested range")
             return False
 
         return True
 
     def _fetch_klines(self):
 
-        start_ms = (
-            pd.to_datetime(self._start_time, utc=True).value // 1_000_000
-        )
+        requested_start = pd.to_datetime(self._start_time, utc=True)
+
+        if self._timeframe == "1m":
+            fetch_start = (
+                requested_start
+                - pd.DateOffset(months=self._warmup_candles)
+            )
+        else:
+            fetch_start = (
+                requested_start
+                - self._TIMEFRAME_DELTAS[self._timeframe]
+                * self._warmup_candles
+            )
+
+        start_ms = fetch_start.value // 1_000_000
+
 
         stop_ms = (
             pd.to_datetime(self._stop_time, utc=True).value // 1_000_000
@@ -943,7 +947,9 @@ class Strategy:
 
     def __init__(self, info:ConnectBinance):
 
-        self._data = info.data.copy()
+        self._data = info.indicator_data.copy()
+        self._requested_start = info._requested_start
+        self._requested_stop = info._requested_stop
         self._trade_df = None
         self._ready = info._ready
 
@@ -1371,6 +1377,33 @@ class Strategy:
 
     def _get_entry_candle_exit_signal(self, i, tp, sl):
         return self._get_exit_signal(i, tp, sl)
+
+    def _set_trade_data(self, data):
+
+        if data is None or data.empty:
+            print("❌ ERROR: No data available for backtesting")
+            return False
+
+        open_time_ns = (
+            data["Open Time"].to_numpy(dtype=np.int64) * 1_000_000
+        )
+
+        close_time_ns = (
+            data["Close Time"].to_numpy(dtype=np.int64) * 1_000_000
+        )
+
+        valid_rows = (
+            (open_time_ns >= self._requested_start.value)
+            & (close_time_ns < self._requested_stop.value)
+        )
+
+        self._trade_df = data.loc[valid_rows].copy()
+
+        if self._trade_df.empty:
+            print("❌ ERROR: No data available within the requested backtest range")
+            return False
+
+        return True
 
     @property
     def trades_info(self):
