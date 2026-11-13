@@ -18,7 +18,7 @@ from enum import Enum
 from math import isfinite, isclose
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
-from numbers import Real
+from numbers import Real, Integral
 
 
 @dataclass
@@ -1068,7 +1068,7 @@ class Strategy:
                     self._record_entry(open_price, date, signal)
 
                     # Check TP/SL during the entry candle
-                    exit_reason = self._get_exit_signal(i, tp, sl)
+                    exit_reason = self._get_entry_candle_exit_signal(i, tp, sl)
 
                     if exit_reason:
 
@@ -1266,6 +1266,44 @@ class Strategy:
             expected_time = previous_time + self._timeframe_delta
 
         return current_time == expected_time
+
+    def _get_open_exit_signal(self, i, tp, sl):
+
+        if not self.in_position:
+            return None
+
+        position = self.position
+        open_price = self._trade_df["Open"].iloc[i]
+
+        if position.side == PositionSide.LONG:
+
+            tp_price = position.entry_price * (1 + tp)
+            sl_price = position.entry_price * (1 - sl)
+
+            if open_price <= sl_price:
+                return ExitReason.STOP_LOSS
+
+            if open_price >= tp_price:
+                return ExitReason.TAKE_PROFIT
+
+        else:
+
+            tp_price = position.entry_price * (1 - tp)
+            sl_price = position.entry_price * (1 + sl)
+
+            if open_price >= sl_price:
+                return ExitReason.STOP_LOSS
+
+            if open_price <= tp_price:
+                return ExitReason.TAKE_PROFIT
+
+        return None
+
+    def _get_ma_exit_signal(self, i):
+        return None
+
+    def _get_entry_candle_exit_signal(self, i, tp, sl):
+        return self._get_exit_signal(i, tp, sl)
 
     @property
     def trades_info(self):
@@ -1534,35 +1572,6 @@ class MovingAverage(Strategy):
 
         return None
 
-    def _get_open_exit_signal(self, i, tp, sl):
-
-        position = self.position
-        open_price = self._trade_df["Open"].iloc[i]
-
-        if position.side == PositionSide.LONG:
-
-            tp_price = position.entry_price * (1 + tp)
-            sl_price = position.entry_price * (1 - sl)
-
-            if open_price <= sl_price:
-                return ExitReason.STOP_LOSS
-
-            if open_price >= tp_price:
-                return ExitReason.TAKE_PROFIT
-
-        else:
-
-            tp_price = position.entry_price * (1 - tp)
-            sl_price = position.entry_price * (1 + sl)
-
-            if open_price >= sl_price:
-                return ExitReason.STOP_LOSS
-
-            if open_price <= tp_price:
-                return ExitReason.TAKE_PROFIT
-
-        return None
-
     def __calculate_sma(self, price, window):
 
         timestamps = self._data.index
@@ -1670,97 +1679,259 @@ class BollingerBand(Strategy):
             
     def trade(self, price:str="Close", margin_portion:float=0.2, window:int=20, num_std_dev:float=2, initial_capital:int=1000, tp:float=0.05, sl:float=0.02, commission_rate:float=0.001):
         
-        print("✨ Start Trading ....")
-        
         if not self.check_inputs(initial_capital, margin_portion, tp, sl, commission_rate):
             return False
+        
+        print("✨ Start Trading ....")
 
         if not self.__init_backtest(initial_capital, price, window, num_std_dev, tp, sl, commission_rate):
             return False
 
-        self._run_backtest(margin_portion, tp, sl, commission_rate)
-
+        if not self._run_backtest(margin_portion, tp, sl, commission_rate):
+            return False
+        
         print("✅ Trading Finished Successfully.")
 
         return True
 
-    def add_bands(self, price:str="Close", window:int=20, num_std_dev:float=2):
+    def add_bands(self, price: str = "Close", window: int = 20, num_std_dev: float = 2):
 
-        if not isinstance(window, int) or window <= 0:
-            print("❌ ERROR: window must be a positive integer")
+        if isinstance(window, bool) or not isinstance(window, Integral) or window < 2:
+            print("❌ ERROR: window must be an integer greater than or equal to 2")
             return False
 
-        if num_std_dev <= 0:
-            print("❌ ERROR: num_std_dev must be greater than Zero")
+        if isinstance(num_std_dev, bool) or not isinstance(num_std_dev, Real):
+            print("❌ ERROR: num_std_dev must be a finite positive number")
             return False
 
-        if self._ready:
-            if price in self._PRICE_TYPE:
-                sma = self._data[price].rolling(window=window).mean()
-                rolling_std = self._data[price].rolling(window=window).std()
-            
-                upper_band = sma + (num_std_dev * rolling_std)
-                lower_band = sma - (num_std_dev * rolling_std)
-    
-                self._data[f"SMA-{price}-{window}"] = sma
-                self._data[f"Uband-{price}{window}-Dev{num_std_dev}"] = upper_band
-                self._data[f"Lband-{price}{window}-Dev{num_std_dev}"] = lower_band
+        if not isfinite(num_std_dev) or num_std_dev <= 0:
+            print("❌ ERROR: num_std_dev must be a finite positive number")
+            return False
+
+        if not self._ready:
+            print("❌ ERROR: Data is not ready")
+            return False
+
+        if price not in self._PRICE_TYPE:
+            print("❌ ERROR: price must be Close, Open, High or Low")
+            return False
+        
+        num_std_dev = float(num_std_dev)
+        sma_column = f"SMA-{price}-{window}"
+        uband_column = f"Uband-{price}{window}-Dev{num_std_dev}"
+        lband_column = f"Lband-{price}{window}-Dev{num_std_dev}"
+
+        existing_columns = {
+            sma_column,
+            uband_column,
+            lband_column
+        }.intersection(self._data.columns)
+
+        if existing_columns:
+
+            required_columns = {
+                sma_column,
+                uband_column,
+                lband_column
+            }
+
+            if existing_columns == required_columns:
                 return True
 
-            print("❌ ERROR: price must be of Close, Open, High or Low")
+            print("❌ ERROR: Incomplete Bollinger Band columns")
+            return False
 
-        return False
-        
-    def _get_entry_signal(self, i):
+        sma, upper_band, lower_band = self.__calculate_bands(
+            self._data[price],
+            window,
+            num_std_dev
+        )
 
-        current_price = self._trade_df.iloc[i][self._price]
+        calculated_columns = {
+            sma_column: sma,
+            uband_column: upper_band,
+            lband_column: lower_band,
+        }
 
-        lband_column = f"Lband-{self._price}{self._window}-Dev{self._num_std_dev}"
-        uband_column = f"Uband-{self._price}{self._window}-Dev{self._num_std_dev}"
+        for column, values in calculated_columns.items():
+            self._data[column] = values
 
-        current_lband = self._trade_df.iloc[i][lband_column]
-        current_uband = self._trade_df.iloc[i][uband_column]
+        return True
 
-        if current_price < current_lband:
-            return PositionSide.LONG
+    def _get_open_exit_signal(self, i, tp, sl):
 
-        if current_price > current_uband:
-            return PositionSide.SHORT
+        exit_reason = super()._get_open_exit_signal(i, tp, sl)
 
-        return None
+        if exit_reason is not None:
+            return exit_reason
 
-    def _get_exit_signal(self, i, current_price, tp, sl):
+        if not self._is_consecutive_candles(i):
+            return None
 
         position = self.position
 
         sma_column = f"SMA-{self._price}-{self._window}"
-        current_sma = self._trade_df.iloc[i][sma_column]
+        previous_sma = self._trade_df[sma_column].iloc[i - 1]
+        open_price = self._trade_df["Open"].iloc[i]
+
+        if position.side == PositionSide.LONG and open_price >= previous_sma:
+            return ExitReason.BOLLINGER_UPWARD_REVERSION
+
+        if position.side == PositionSide.SHORT and open_price <= previous_sma:
+            return ExitReason.BOLLINGER_DOWNWARD_REVERSION
+
+        return None
+
+    def _get_entry_signal(self, i):
+
+        current_price = self._trade_df[self._price].iloc[i]
+        previous_price = self._trade_df[self._price].iloc[i - 1]
+
+        lband_column = f"Lband-{self._price}{self._window}-Dev{self._num_std_dev}"
+        uband_column = f"Uband-{self._price}{self._window}-Dev{self._num_std_dev}"
+
+        current_lband = self._trade_df[lband_column].iloc[i]
+        previous_lband = self._trade_df[lband_column].iloc[i - 1]
+
+        current_uband = self._trade_df[uband_column].iloc[i]
+        previous_uband = self._trade_df[uband_column].iloc[i - 1]
+
+        # Price crosses below the lower band
+        if previous_price >= previous_lband and current_price < current_lband:
+            return PositionSide.LONG
+
+        # Price crosses above the upper band
+        if previous_price <= previous_uband and current_price > current_uband:
+            return PositionSide.SHORT
+
+        return None
+
+    def _get_entry_candle_exit_signal(self, i, tp, sl):
+
+        position = self.position
+
+        high_price = self._trade_df["High"].iloc[i]
+        low_price = self._trade_df["Low"].iloc[i]
 
         if position.side == PositionSide.LONG:
 
-            if current_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price <= position.entry_price * (1 - sl):
+            if low_price <= position.entry_price * (1 - sl):
                 return ExitReason.STOP_LOSS
 
-            if current_price >= current_sma:
+            if high_price >= position.entry_price * (1 + tp):
+                return ExitReason.TAKE_PROFIT
+
+        else:
+
+            if high_price >= position.entry_price * (1 + sl):
+                return ExitReason.STOP_LOSS
+
+            if low_price <= position.entry_price * (1 - tp):
+                return ExitReason.TAKE_PROFIT
+
+        return None
+
+    def _get_exit_signal(self, i, tp, sl):
+
+        position = self.position
+
+        high_price = self._trade_df["High"].iloc[i]
+        low_price = self._trade_df["Low"].iloc[i]
+
+        # Stop Loss and Take Profit
+        if position.side == PositionSide.LONG:
+
+            if low_price <= position.entry_price * (1 - sl):
+                return ExitReason.STOP_LOSS
+
+            if high_price >= position.entry_price * (1 + tp):
+                return ExitReason.TAKE_PROFIT
+
+        else:
+
+            if high_price >= position.entry_price * (1 + sl):
+                return ExitReason.STOP_LOSS
+
+            if low_price <= position.entry_price * (1 - tp):
+                return ExitReason.TAKE_PROFIT
+
+        # Bollinger reversion requires consecutive candles
+        if not self._is_consecutive_candles(i):
+            return None
+
+        sma_column = f"SMA-{self._price}-{self._window}"
+        previous_sma = self._trade_df[sma_column].iloc[i - 1]
+
+        if position.side == PositionSide.LONG:
+
+            if high_price >= previous_sma:
                 return ExitReason.BOLLINGER_UPWARD_REVERSION
 
         else:
 
-            if current_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_price >= position.entry_price * (1 + sl):
-                return ExitReason.STOP_LOSS
-
-            if current_price <= current_sma:
+            if low_price <= previous_sma:
                 return ExitReason.BOLLINGER_DOWNWARD_REVERSION
 
         return None
 
+    def _get_exit_price(self, i, exit_reason):
+
+        row = self._trade_df.iloc[i]
+        position = self.position
+
+        if exit_reason in (
+            ExitReason.BOLLINGER_UPWARD_REVERSION,
+            ExitReason.BOLLINGER_DOWNWARD_REVERSION,
+        ):
+            sma_column = f"SMA-{self._price}-{self._window}"
+            sma_price = self._trade_df[sma_column].iloc[i - 1]
+            if position.side == PositionSide.LONG:
+                return max(row["Open"], sma_price)
+
+            return min(row["Open"], sma_price)
+
+
+        if position.side == PositionSide.LONG:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 - self._statistics["sl"])
+                return min(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 + self._statistics["tp"])
+                return max(row["Open"], target_price)
+
+        else:
+
+            if exit_reason == ExitReason.STOP_LOSS:
+                stop_price = position.entry_price * (1 + self._statistics["sl"])
+                return max(row["Open"], stop_price)
+
+            if exit_reason == ExitReason.TAKE_PROFIT:
+                target_price = position.entry_price * (1 - self._statistics["tp"])
+                return min(row["Open"], target_price)
+
+        raise ValueError(f"Unsupported exit reason: {exit_reason}")
+
     def __check_sma_dev(self, price:str, window:int, num_std_dev:float):
+        
+        if isinstance(window, bool) or not isinstance(window, Integral) or window < 2:
+            print("❌ ERROR: window must be an integer greater than or equal to 2")
+            return False
+
+        if isinstance(num_std_dev, bool) or not isinstance(num_std_dev, Real):
+            print("❌ ERROR: num_std_dev must be a finite positive number")
+            return False
+
+        if not isfinite(num_std_dev) or num_std_dev <= 0:
+            print("❌ ERROR: num_std_dev must be a finite positive number")
+            return False
+
+        if price not in self._PRICE_TYPE:
+            print("❌ ERROR: Unsupported price type")
+            return False
+
+        num_std_dev = float(num_std_dev)
         sma_column = f"SMA-{price}-{window}"
         uband_column = f"Uband-{price}{window}-Dev{num_std_dev}"
         lband_column = f"Lband-{price}{window}-Dev{num_std_dev}"
@@ -1780,12 +1951,15 @@ class BollingerBand(Strategy):
         return True
 
     def __init_backtest(self, initial_capital, price, window, num_std_dev, tp, sl, commission_rate):
+        
         if not self._ready:
             print("❌ ERROR: Data is not ready")
             return False
 
         if not self.__check_sma_dev(price, window, num_std_dev):
             return False
+
+        num_std_dev = float(num_std_dev)
 
         if not self._init_backtest(initial_capital, tp, sl, commission_rate):
             return False
@@ -1801,9 +1975,35 @@ class BollingerBand(Strategy):
         self._num_std_dev = num_std_dev
 
         self._statistics["num-std-dev"] = num_std_dev
-        self._statistics["sma"] = f"{price}{window}"
+        self._statistics["sma"] = sma_column
 
         return True
+
+    def __calculate_bands(self, price, window, num_std_dev):
+
+        timestamps = self._data.index
+        previous_timestamps = timestamps.to_series().shift(1)
+
+        if self._timeframe_label == "1m":
+            expected_timestamps = previous_timestamps + pd.DateOffset(months=1)
+        else:
+            expected_timestamps = previous_timestamps + self._timeframe_delta
+
+        new_segment = timestamps.to_series().ne(expected_timestamps)
+        groups = new_segment.cumsum()
+
+        sma = price.groupby(groups, sort=False).transform(
+            lambda segment: segment.rolling(window=window).mean()
+        )
+
+        rolling_std = price.groupby(groups, sort=False).transform(
+            lambda segment: segment.rolling(window=window).std(ddof=0)
+        )
+
+        upper_band = sma + num_std_dev * rolling_std
+        lower_band = sma - num_std_dev * rolling_std
+
+        return sma, upper_band, lower_band
 
 
 class RSI(Strategy):
