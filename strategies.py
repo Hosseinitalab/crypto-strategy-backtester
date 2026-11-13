@@ -174,8 +174,6 @@ class ConnectBinance:
             )
 
     def _get_data(self):
-        if not self._ready:
-            return False
 
         klines = self._fetch_klines()
 
@@ -203,8 +201,6 @@ class ConnectBinance:
         return True
 
     def _modify_columns(self):
-        if not self._ready:
-            return
 
         self.data["Open Time"] = pd.to_numeric(self.data["Open Time"], errors="coerce")
         self.data["Close Time"] = pd.to_numeric(self.data["Close Time"], errors="coerce")
@@ -694,6 +690,8 @@ class ConnectBinance:
 
         for attempt in range(max_retries + 1):
 
+            server_retry_after = False
+
             try:
 
                 with self._KLINE_REQUEST_LOCK:
@@ -752,6 +750,8 @@ class ConnectBinance:
                     if not isfinite(delay) or delay <= 0:
                         raise ValueError
 
+                    server_retry_after = True
+
                 except (TypeError, ValueError, OverflowError):
                     delay = 2 ** attempt
 
@@ -772,8 +772,9 @@ class ConnectBinance:
                 print("❌ ERROR: Maximum retry attempts reached")
                 return None
 
-            # Limit the maximum retry delay.
-            delay = min(delay, self._MAX_RETRY_DELAY)
+            # Limit only locally calculated retry delays.
+            if not server_retry_after:
+                delay = min(delay, self._MAX_RETRY_DELAY)
 
             print(f"🔄 Retrying in {delay:.1f} seconds...")
             time.sleep(delay)
@@ -861,12 +862,20 @@ class Strategy:
         self._price = None
 
     def report(self):
+
+        if not self._statistics or self._trade_df is None:
+            print("❌ ERROR: No backtest results available")
+            return False
+
         self._report_details()
         self._report_graph().show()
 
+        return True
+
     def _report_graph(self):
-        if not self._ready:
-            print("❌ ERROR: Data is not ready")
+
+        if not self._ready or not self._statistics or self._trade_df is None:
+            print("❌ ERROR: No backtest results available")
             return False
     
         # plot capital Trend
@@ -885,8 +894,9 @@ class Strategy:
         return fig
 
     def _report_details(self):
-        if not self._ready:
-            print("❌ ERROR: Data is not ready")
+
+        if not self._ready or not self._statistics:
+            print("❌ ERROR: Backtest results are not available")
             return False
             
         print(f"===================  Final Backtest Result of {self._STRATEGY_NAME} Strategy ===================")
@@ -901,7 +911,7 @@ class Strategy:
 
     def _run_backtest(self, margin_portion: float, tp: float, sl: float, commission_rate: float):
 
-        if len(self._trade_df) < 3:
+        if self._trade_df is None or len(self._trade_df) < 3:
             print("❌ ERROR: Not enough data for trading")
             return False
 

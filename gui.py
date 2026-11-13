@@ -1705,6 +1705,7 @@ class  TradingGUI(QWidget):
                 self._src = pickle.load(f)
                 text = self._connection_result_label.text() + "\n" + "📂 Loaded data from file."
                 self._connection_result_label.setText(text)
+                self._time_frame_label = self._src._time_frame
         
         except:
             try:
