@@ -929,7 +929,14 @@ class Strategy:
         "entry-price": 0.0,
         "exit-date": None,
         "exit-price": 0.0,
+        "position-size": 0.0,
+        "margin": 0.0,
         "reason": "",
+        "gross-pnl": 0.0,
+        "entry-commission": 0.0,
+        "exit-commission": 0.0,
+        "total-commission": 0.0,
+        "net-pnl": 0.0,
         "trade-return": 0.0,
         "account-impact": 0.0,
     }
@@ -1161,11 +1168,22 @@ class Strategy:
         self._current_trade["entry-date"] = date
         self._current_trade["entry-price"] = entry_price
         self._current_trade["position-type"] = side.value
+        self._current_trade["position-size"] = self.position.size
+        self._current_trade["margin"] = self.position.margin
 
     def _record_trade(self, result: TradeResult, date):
         self._current_trade["exit-date"] = date
         self._current_trade["exit-price"] = result.exit_price
         self._current_trade["reason"] = result.reason.value
+
+        self._current_trade["gross-pnl"] = result.gross_pnl
+        self._current_trade["entry-commission"] = result.entry_commission
+        self._current_trade["exit-commission"] = result.exit_commission
+        self._current_trade["total-commission"] = (
+            result.entry_commission + result.exit_commission
+        )
+        self._current_trade["net-pnl"] = result.net_pnl
+
         self._current_trade["trade-return"] = result.trade_return
         self._current_trade["account-impact"] = result.account_impact
 
@@ -1338,15 +1356,17 @@ class MovingAverage(Strategy):
 
         return True
 
-    def add_sma(self, sma_list:dict):
+    def add_sma(self, sma_list: dict):
 
         if not isinstance(sma_list, dict):
             return False
 
         if not self._ready:
             return False
-        
-        # Validate the entire input before modifying _data.
+
+        pending_sma = {}
+
+        # Validate inputs and identify missing SMA columns.
         for price, window_list in sma_list.items():
 
             if price not in self._PRICE_TYPE:
@@ -1359,61 +1379,52 @@ class MovingAverage(Strategy):
 
             for window in window_list:
 
-                if isinstance(window, bool) or (
-                    isinstance(window, Real) and not float(window).is_integer()
-                ):
+                if isinstance(window, bool):
                     print(f"❌ ERROR: Invalid SMA window: {window}")
                     return False
 
                 try:
-                    w = int(window)
+                    numeric_window = float(window)
                 except (TypeError, ValueError, OverflowError):
                     print(f"❌ ERROR: Invalid SMA window: {window}")
                     return False
+
+                if not isfinite(numeric_window) or not numeric_window.is_integer():
+                    print(f"❌ ERROR: Invalid SMA window: {window}")
+                    return False
+
+                w = int(numeric_window)
 
                 if w <= 0:
                     print(f"❌ ERROR: Window must be greater than zero: {window}")
                     return False
 
-        added = False
+                column = f"SMA-{price}-{w}"
 
-        for price, window_list in sma_list.items():
-
-            for window in window_list:
-
-                w = int(window)
-
-                if f"SMA-{price}-{w}" in self._data.columns:
+                if column in self._data.columns or column in pending_sma:
                     continue
 
-                pending_sma = {}
+                pending_sma[column] = (price, w)
 
-                for price, window_list in sma_list.items():
+        if not pending_sma:
+            return False
 
-                    for window in window_list:
+        # Calculate all new SMA values before modifying _data.
+        calculated_sma = {
+            column: self.__calculate_sma(self._data[price], window)
+            for column, (price, window) in pending_sma.items()
+        }
 
-                        w = int(window)
-                        column = f"SMA-{price}-{w}"
+        # Add calculated columns and update SMA metadata.
+        for column, values in calculated_sma.items():
 
-                        if column in self._data.columns:
-                            continue
+            price, window = pending_sma[column]
 
-                        pending_sma[column] = (
-                            price,
-                            w,
-                            self.__calculate_sma(self._data[price], w)
-                        )
+            self._data[column] = values
+            self._sma[price].append(window)
+            self._sma[price].sort()
 
-                for column, (price, window, values) in pending_sma.items():
-
-                    self._data[column] = values
-
-                    self._sma[price].append(window)
-                    self._sma[price].sort()
-
-                added = bool(pending_sma)
-                
-        return added
+        return True
 
     def _get_entry_signal(self, i):
 
@@ -1583,14 +1594,16 @@ class MovingAverage(Strategy):
         if not self._init_backtest(initial_capital, tp, sl, commission_rate):
             return False
 
+        short_window, long_window = sorted(windows) 
+
         sma_short = f"SMA-{price}-{short_window}"
         sma_long = f"SMA-{price}-{long_window}"
 
         self._trade_df = self._data.dropna(subset=[sma_short, sma_long]).copy()
-        self._windows = sorted(windows)
-        short_window, long_window = self._windows  
 
+        self._windows = (short_window, long_window)
         self._price = price
+
         self._statistics["crossover"] = f"{price} {short_window}-{long_window}"
 
         return True
