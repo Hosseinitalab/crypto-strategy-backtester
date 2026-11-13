@@ -15,9 +15,10 @@ import time
 
 from threading import Lock
 from enum import Enum
-from math import isfinite
+from math import isfinite, isclose
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
+from numbers import Real
 
 
 @dataclass
@@ -51,17 +52,30 @@ class Position:
                 "entry_commission must be finite and non-negative"
             )
 
-    def unrealized_pnl(self, price: float) -> float:
-        if self.side == PositionSide.LONG:
-            return self.size * (price - self.entry_price)
+        if self.entry_commission > self.margin:
+            raise ValueError("entry_commission cannot exceed margin")
 
-        return self.size * (self.entry_price - price)
+    @staticmethod
+    def _validate_price(price: float):
+
+        if not isfinite(price) or price <= 0:
+            raise ValueError("price must be finite and greater than zero")
+
+    def unrealized_pnl(self, price: float) -> float:
+        self._validate_price(price)
+        pnl = (
+            self.size * (price - self.entry_price)
+            if self.side == PositionSide.LONG
+            else self.size * (self.entry_price - price)
+        )
+
+        if not isfinite(pnl):
+            raise ArithmeticError("Calculated PnL is not finite")
+
+        return pnl
 
     def gross_pnl(self, exit_price: float) -> float:
         return self.unrealized_pnl(exit_price)
-
-    
-
 
 @dataclass
 class TradeResult:
@@ -74,6 +88,58 @@ class TradeResult:
     trade_return: float
     account_impact: float
     reason: ExitReason
+
+    def __post_init__(self):
+
+        if not isinstance(self.reason, ExitReason):
+            raise TypeError("reason must be an ExitReason")
+
+        numeric_fields = (
+            self.exit_price,
+            self.gross_pnl,
+            self.entry_commission,
+            self.exit_commission,
+            self.net_pnl,
+            self.trade_return,
+            self.account_impact,
+        )
+
+        if not all(
+            isinstance(value, Real) and not isinstance(value, bool)
+            for value in numeric_fields
+        ):
+            raise TypeError("All TradeResult numeric fields must be real numbers")
+
+        if not isfinite(self.exit_price) or self.exit_price <= 0:
+            raise ValueError("exit_price must be finite and greater than zero")
+
+        if not all(
+            isfinite(value)
+            for value in (
+                self.gross_pnl,
+                self.net_pnl,
+                self.trade_return,
+                self.account_impact,
+            )
+        ):
+            raise ValueError("PnL and return values must be finite")
+
+        if not all(
+            isfinite(value) and value >= 0
+            for value in (
+                self.entry_commission,
+                self.exit_commission,
+            )
+        ):
+            raise ValueError("Commissions must be finite and non-negative")
+
+        if not isclose(
+            self.net_pnl,
+            self.gross_pnl - self.entry_commission - self.exit_commission,
+            rel_tol=1e-9,
+            abs_tol=1e-9
+        ):
+            raise ValueError("net_pnl does not match gross_pnl and commissions")
 
 
 class ConnectBinance:
