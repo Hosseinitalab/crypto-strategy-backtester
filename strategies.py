@@ -1055,10 +1055,10 @@ class Strategy:
 
                 else:
 
-                    if signal_is_valid:
+                    if self._is_consecutive_candles(i - 1):
 
-                        # Check MA exit signal from the previous completed candle
-                        exit_reason = self._get_ma_exit_signal(i - 1)
+                        # Check strategy-specific exit signal before the current candle opens
+                        exit_reason = self._get_pre_open_exit_signal(i - 1)
 
                         if exit_reason:
 
@@ -1081,8 +1081,11 @@ class Strategy:
 
             else:
 
-                signal = self._get_entry_signal(i - 1) if signal_is_valid else None
-
+                if i == len(self._trade_df) - 1:
+                    signal = None
+                else:
+                    signal = self._get_entry_signal(i - 1) if signal_is_valid else None
+                
                 if signal:
 
                     self.position = self._open_position(signal, open_price, margin_portion, commission_rate)
@@ -1098,25 +1101,28 @@ class Strategy:
                         self._record_trade(result, date)
 
             # -----------------------------------------
-            # 3. Update equity at candle Close
+            # 3. Force-close any remaining position
+            #    on the final candle
             # -----------------------------------------
 
             close_price = self._trade_df["Close"].iloc[i]
 
+            if i == len(self._trade_df) - 1 and self.in_position:
+
+                result = self._close_position(
+                    close_price,
+                    ExitReason.FINAL_PRICE,
+                    commission_rate
+                )
+
+                self._record_trade(result, date)
+
+
+            # -----------------------------------------
+            # 4. Update equity at candle Close
+            # -----------------------------------------
+
             self._update_equity(close_price)
-
-        # -----------------------------------------
-        # 4. Force-close any remaining position
-        # -----------------------------------------
-
-        if self.in_position:
-
-            final_date = dates[-1]
-            final_price = self._trade_df["Close"].iloc[-1]
-
-            result = self._close_position(final_price, ExitReason.FINAL_PRICE, commission_rate)
-            self._record_trade(result, final_date)
-            self._equity_curve[-1] = self._statistics["capital"]
 
         self._trade_df["Equity"] = self._equity_curve
 
@@ -1151,12 +1157,7 @@ class Strategy:
         gross_pnl = position.gross_pnl(exit_price)
         net_pnl = gross_pnl - position.entry_commission - exit_commission
 
-
-        if position.side == PositionSide.LONG:
-            new_margin = exit_value - exit_commission
-
-        else:
-            new_margin = position.margin + gross_pnl - exit_commission
+        new_margin = position.margin + gross_pnl - exit_commission
 
         self._statistics["commission-paid"] += exit_commission
         self._statistics["capital"] += new_margin
@@ -1303,8 +1304,15 @@ class Strategy:
         # Validate initial capital.
         initial_capital = self._statistics["initial-capital"]
 
-        if initial_capital <= 0:
-            raise RuntimeError("Initial capital must be positive")
+        if (
+            isinstance(initial_capital, bool)
+            or not isinstance(initial_capital, Real)
+            or not isfinite(initial_capital)
+            or initial_capital <= 0
+        ):
+            raise RuntimeError(
+                "Initial capital must be a finite positive number"
+            )
 
         # Validate final capital.
         final_capital = self._statistics["capital"]
@@ -1372,11 +1380,40 @@ class Strategy:
 
         return None
 
-    def _get_ma_exit_signal(self, i):
+    def _get_tp_sl_exit_signal(self, i, tp, sl):
+
+        if not self.in_position:
+            return None
+
+        position = self.position
+
+        high_price = self._trade_df["High"].iloc[i]
+        low_price = self._trade_df["Low"].iloc[i]
+
+        if position.side == PositionSide.LONG:
+
+            tp_hit = high_price >= position.entry_price * (1 + tp)
+            sl_hit = low_price <= position.entry_price * (1 - sl)
+
+        else:
+
+            tp_hit = low_price <= position.entry_price * (1 - tp)
+            sl_hit = high_price >= position.entry_price * (1 + sl)
+
+        # Conservative assumption
+        if sl_hit:
+            return ExitReason.STOP_LOSS
+
+        if tp_hit:
+            return ExitReason.TAKE_PROFIT
+
+        return None
+
+    def _get_pre_open_exit_signal(self, i):
         return None
 
     def _get_entry_candle_exit_signal(self, i, tp, sl):
-        return self._get_exit_signal(i, tp, sl)
+        return self._get_tp_sl_exit_signal(i, tp, sl)
 
     def _set_trade_data(self, data):
 
@@ -1583,36 +1620,7 @@ class MovingAverage(Strategy):
         return None
 
     def _get_exit_signal(self, i, tp, sl):
-
-        position = self.position
-
-        high = self._trade_df["High"].iloc[i]
-        low = self._trade_df["Low"].iloc[i]
-
-        if position.side == PositionSide.LONG:
-
-            tp_price = position.entry_price * (1 + tp)
-            sl_price = position.entry_price * (1 - sl)
-
-            tp_hit = high >= tp_price
-            sl_hit = low <= sl_price
-
-        else:
-
-            tp_price = position.entry_price * (1 - tp)
-            sl_price = position.entry_price * (1 + sl)
-
-            tp_hit = low <= tp_price
-            sl_hit = high >= sl_price
-
-        # Conservative assumption
-        if sl_hit:
-            return ExitReason.STOP_LOSS
-
-        if tp_hit:
-            return ExitReason.TAKE_PROFIT
-
-        return None  
+        return self._get_tp_sl_exit_signal(i, tp, sl)
 
     def _get_exit_price(self, i, exit_reason):
 
@@ -1644,7 +1652,7 @@ class MovingAverage(Strategy):
 
         raise ValueError(f"Unsupported exit reason: {exit_reason}")
 
-    def _get_ma_exit_signal(self, i):
+    def _get_pre_open_exit_signal(self, i):
 
         if not self.in_position:
             return None
@@ -1708,8 +1716,13 @@ class MovingAverage(Strategy):
         sma_short = f"SMA-{price}-{short_window}"
         sma_long = f"SMA-{price}-{long_window}"
 
-        self._trade_df = self._data.dropna(subset=[sma_short, sma_long]).copy()
+        trade_data = self._data.dropna(
+            subset=[sma_short, sma_long]
+        ).copy()
 
+        if not self._set_trade_data(trade_data):
+            return False
+        
         self._windows = (short_window, long_window)
         self._price = price
 
@@ -1868,6 +1881,9 @@ class BollingerBand(Strategy):
         if not self._is_consecutive_candles(i):
             return None
 
+        if not self.in_position:
+            return None
+
         position = self.position
 
         sma_column = f"SMA-{self._price}-{self._window}"
@@ -1933,27 +1949,15 @@ class BollingerBand(Strategy):
 
     def _get_exit_signal(self, i, tp, sl):
 
+        exit_reason = self._get_tp_sl_exit_signal(i, tp, sl)
+
+        if exit_reason:
+            return exit_reason
+
+        if not self.in_position:
+            return None
+
         position = self.position
-
-        high_price = self._trade_df["High"].iloc[i]
-        low_price = self._trade_df["Low"].iloc[i]
-
-        # Stop Loss and Take Profit
-        if position.side == PositionSide.LONG:
-
-            if low_price <= position.entry_price * (1 - sl):
-                return ExitReason.STOP_LOSS
-
-            if high_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-        else:
-
-            if high_price >= position.entry_price * (1 + sl):
-                return ExitReason.STOP_LOSS
-
-            if low_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
 
         # Bollinger reversion requires consecutive candles
         if not self._is_consecutive_candles(i):
@@ -1961,6 +1965,9 @@ class BollingerBand(Strategy):
 
         sma_column = f"SMA-{self._price}-{self._window}"
         previous_sma = self._trade_df[sma_column].iloc[i - 1]
+
+        high_price = self._trade_df["High"].iloc[i]
+        low_price = self._trade_df["Low"].iloc[i]
 
         if position.side == PositionSide.LONG:
 
@@ -2068,8 +2075,13 @@ class BollingerBand(Strategy):
         uband_column = f"Uband-{price}{window}-Dev{num_std_dev}"
         lband_column = f"Lband-{price}{window}-Dev{num_std_dev}"    
             
-        self._trade_df = self._data.dropna(subset=[sma_column, lband_column, uband_column]).copy()
-        
+        trade_data = self._data.dropna(
+            subset=[sma_column, lband_column, uband_column]
+        ).copy()
+
+        if not self._set_trade_data(trade_data):
+            return False      
+          
         self._price = price
         self._window = window
         self._num_std_dev = num_std_dev
@@ -2084,7 +2096,7 @@ class BollingerBand(Strategy):
         timestamps = self._data.index
         previous_timestamps = timestamps.to_series().shift(1)
 
-        if self._timeframe_label == "1m":
+        if self._timeframe == "1m":
             expected_timestamps = previous_timestamps + pd.DateOffset(months=1)
         else:
             expected_timestamps = previous_timestamps + self._timeframe_delta
@@ -2226,34 +2238,30 @@ class RSI(Strategy):
 
     def _get_exit_signal(self, i, tp, sl):
 
+        exit_reason = self._get_tp_sl_exit_signal(i, tp, sl)
+
+        if exit_reason:
+            return exit_reason
+
+        if not self.in_position:
+            return None
+
+        if not self._is_consecutive_candles(i):
+            return None
+
         position = self.position
 
         rsi_column = f"RSI-{self._price}-{self._window}"
-        current_rsi = self._trade_df[rsi_column].iloc[i]
-
-        high_price = self._trade_df["High"].iloc[i]
-        low_price = self._trade_df["Low"].iloc[i]
+        previous_rsi = self._trade_df[rsi_column].iloc[i - 1]
 
         if position.side == PositionSide.LONG:
 
-            if low_price <= position.entry_price * (1 - sl):
-                return ExitReason.STOP_LOSS
-
-            if high_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_rsi >= self._overbought_level:
+            if previous_rsi >= self._overbought_level:
                 return ExitReason.RSI_OVERBOUGHT
 
         else:
 
-            if high_price >= position.entry_price * (1 + sl):
-                return ExitReason.STOP_LOSS
-
-            if low_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-            if current_rsi <= self._oversold_level:
+            if previous_rsi <= self._oversold_level:
                 return ExitReason.RSI_OVERSOLD
 
         return None
@@ -2267,7 +2275,7 @@ class RSI(Strategy):
             ExitReason.RSI_OVERBOUGHT,
             ExitReason.RSI_OVERSOLD,
         ):
-            return row["Close"]
+            return row["Open"]
 
         if position.side == PositionSide.LONG:
 
@@ -2345,8 +2353,13 @@ class RSI(Strategy):
 
         rsi_column = f"RSI-{price}-{window}"
 
-        self._trade_df = self._data.dropna(subset=[rsi_column]).copy()
+        trade_data = self._data.dropna(
+            subset=[rsi_column]
+        ).copy()
 
+        if not self._set_trade_data(trade_data):
+            return False
+        
         self._price = price
         self._window = window
         self._oversold_level = oversold_level
@@ -2439,19 +2452,24 @@ class DonchianChannel(Strategy):
         uband = f"UpperChannel-{self._window}"
         lband = f"LowerChannel-{self._window}"
 
-        current_uband = self._trade_df.iloc[i][uband]
-        current_lband = self._trade_df.iloc[i][lband]
-        current_close = self._trade_df.iloc[i]["Close"]
+        previous_uband = self._trade_df.iloc[i - 1][uband]
+        previous_lband = self._trade_df.iloc[i - 1][lband]
+        previous_close = self._trade_df.iloc[i - 1]["Close"]
 
-        if current_close > current_uband:
+        if previous_close > previous_uband:
             return PositionSide.LONG
 
-        if current_close < current_lband:
+        if previous_close < previous_lband:
             return PositionSide.SHORT
 
         return None
 
     def _get_exit_signal(self, i, tp, sl):
+
+        exit_reason = self._get_tp_sl_exit_signal(i, tp, sl)
+
+        if exit_reason:
+            return exit_reason
 
         if not self.in_position:
             return None
@@ -2459,36 +2477,23 @@ class DonchianChannel(Strategy):
         position = self.position
         mband = f"MiddleChannel-{self._window}"
 
-        high_price = self._trade_df.iloc[i]["High"]
-        low_price = self._trade_df.iloc[i]["Low"]
-        current_mband = self._trade_df.iloc[i][mband]
+        if not self._is_consecutive_candles(i - 1):
+            return None
+
+        if not self._is_consecutive_candles(i):
+            return None
+
+        previous_close = self._trade_df["Close"].iloc[i - 1]
+        previous_mband = self._trade_df[mband].iloc[i - 1]
 
         if position.side == PositionSide.LONG:
 
-            if low_price <= position.entry_price * (1 - sl):
-                return ExitReason.STOP_LOSS
-
-            if high_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-            if not self._is_consecutive_candles(i):
-                return None
-
-            if self._trade_df.iloc[i]["Close"] < current_mband:
+            if previous_close < previous_mband:
                 return ExitReason.DONCHIAN_MIDDLE_CROSS_DOWN
 
         else:
 
-            if high_price >= position.entry_price * (1 + sl):
-                return ExitReason.STOP_LOSS
-
-            if low_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-            if not self._is_consecutive_candles(i):
-                return None
-
-            if self._trade_df.iloc[i]["Close"] > current_mband:
+            if previous_close > previous_mband:
                 return ExitReason.DONCHIAN_MIDDLE_CROSS_UP
 
         return None
@@ -2501,12 +2506,12 @@ class DonchianChannel(Strategy):
         row = self._trade_df.iloc[i]
         position = self.position
 
-        # Middle Channel exits are confirmed at candle close.
+        # Middle Channel exits are confirmed at candle Open.
         if exit_reason in (
             ExitReason.DONCHIAN_MIDDLE_CROSS_DOWN,
             ExitReason.DONCHIAN_MIDDLE_CROSS_UP,
         ):
-            return row["Close"]
+            return row["Open"]
 
         if position.side == PositionSide.LONG:
 
@@ -2579,18 +2584,19 @@ class DonchianChannel(Strategy):
         lower_channel = f"LowerChannel-{window}"
         middle_channel = f"MiddleChannel-{window}"
 
-        trade_df = self._data.dropna(
+        trade_data = self._data.dropna(
             subset=[upper_channel, lower_channel, middle_channel]
         ).copy()
 
-        if len(trade_df) < 3:
+        if not self._set_trade_data(trade_data):
+            return False
+
+        if len(self._trade_df) < 3:
             print("❌ ERROR: Not enough valid data for backtesting")
             return False
 
         if not self._init_backtest(initial_capital, tp, sl, commission_rate):
             return False
-
-        self._trade_df = trade_df
         
         self._window = window
 
@@ -2625,10 +2631,10 @@ class MACD(Strategy):
 
     def _get_entry_signal(self, i):
 
-        new_signal = self._trade_df.iloc[i]["Signal"]
-        old_signal = self._trade_df.iloc[i - 1]["Signal"]
-        new_macd = self._trade_df.iloc[i]["MACD"]
-        old_macd = self._trade_df.iloc[i - 1]["MACD"]
+        new_signal = self._trade_df.iloc[i - 1]["Signal"]
+        old_signal = self._trade_df.iloc[i - 2]["Signal"]
+        new_macd = self._trade_df.iloc[i - 1]["MACD"]
+        old_macd = self._trade_df.iloc[i - 2]["MACD"]
 
         if old_macd <= old_signal and new_macd > new_signal:
             return PositionSide.LONG
@@ -2639,38 +2645,35 @@ class MACD(Strategy):
         return None
 
     def _get_exit_signal(self, i, tp, sl):
+
+        exit_reason = self._get_tp_sl_exit_signal(i, tp, sl)
+
+        if exit_reason:
+            return exit_reason
+
+        if not self.in_position:
+            return None
+
         position = self.position
 
-        new_signal = self._trade_df.iloc[i]["Signal"]
-        old_signal = self._trade_df.iloc[i - 1]["Signal"]
-        new_macd = self._trade_df.iloc[i]["MACD"]
-        old_macd = self._trade_df.iloc[i - 1]["MACD"]
+        new_signal = self._trade_df.iloc[i - 1]["Signal"]
+        old_signal = self._trade_df.iloc[i - 2]["Signal"]
 
-        high_price = self._trade_df["High"].iloc[i]
-        low_price = self._trade_df["Low"].iloc[i]
+        new_macd = self._trade_df.iloc[i - 1]["MACD"]
+        old_macd = self._trade_df.iloc[i - 2]["MACD"]
+
+        if not self._is_consecutive_candles(i - 1):
+            return None
+
+        if not self._is_consecutive_candles(i):
+            return None
 
         if position.side == PositionSide.LONG:
-            if low_price <= position.entry_price * (1 - sl):
-                return ExitReason.STOP_LOSS
-
-            if high_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-            if not self._is_consecutive_candles(i):
-                return None
 
             if old_macd >= old_signal and new_macd < new_signal:
                 return ExitReason.MACD_CROSS_DOWN
 
         else:
-            if high_price >= position.entry_price * (1 + sl):
-                return ExitReason.STOP_LOSS
-
-            if low_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-            if not self._is_consecutive_candles(i):
-                return None
 
             if old_macd <= old_signal and new_macd > new_signal:
                 return ExitReason.MACD_CROSS_UP
@@ -2682,12 +2685,12 @@ class MACD(Strategy):
         row = self._trade_df.iloc[i]
         position = self.position
 
-        # MACD crossover exits are confirmed at the candle close.
+        # MACD crossover exits are confirmed at the candle Open.
         if exit_reason in (
             ExitReason.MACD_CROSS_DOWN,
             ExitReason.MACD_CROSS_UP,
         ):
-            return row["Close"]
+            return row["Open"]
 
         if position.side == PositionSide.LONG:
 
@@ -2730,9 +2733,12 @@ class MACD(Strategy):
         if not self.__add_macd(price, slow_ema, fast_ema, signal_ema):
             return False
 
-        self._trade_df = self._data.dropna(
+        trade_data = self._data.dropna(
             subset=["MACD", "Signal"]
         ).copy()
+
+        if not self._set_trade_data(trade_data):
+            return False
 
         self._price = price
 
@@ -2854,52 +2860,31 @@ class Hybrid(Strategy):
 
     def _get_entry_signal(self, i):
 
-        new_signal = self._trade_df.iloc[i]["Signal"]
-        old_signal = self._trade_df.iloc[i - 1]["Signal"]
-        new_macd = self._trade_df.iloc[i]["MACD"]
-        old_macd = self._trade_df.iloc[i - 1]["MACD"]
+        if not self._is_consecutive_candles(i - 1):
+            return None
+        
+        new_signal = self._trade_df.iloc[i - 1]["Signal"]
+        old_signal = self._trade_df.iloc[i - 2]["Signal"]
 
-        current_price = self._trade_df.iloc[i][self._price]
-        current_ema = self._trade_df.iloc[i][f"EMA-{self._ema_window}"]
-        current_rsi = self._trade_df.iloc[i][f"RSI-{self._rsi_window}"]
+        new_macd = self._trade_df.iloc[i - 1]["MACD"]
+        old_macd = self._trade_df.iloc[i - 2]["MACD"]
 
-        if old_macd <= old_signal and new_macd > new_signal and current_rsi > self._rsi_threshold and current_price > current_ema:
+        previous_price = self._trade_df.iloc[i - 1][self._price]
+        previous_ema = self._trade_df.iloc[i - 1][f"EMA-{self._ema_window}"]
+        previous_rsi = self._trade_df.iloc[i - 1][f"RSI-{self._rsi_window}"]
+
+        if old_macd <= old_signal and new_macd > new_signal and previous_rsi > self._rsi_threshold and previous_price > previous_ema:
             return PositionSide.LONG
 
-        if old_macd >= old_signal and new_macd < new_signal and current_rsi < self._rsi_threshold and current_price < current_ema:
+        if old_macd >= old_signal and new_macd < new_signal and previous_rsi < self._rsi_threshold and previous_price < previous_ema:
             return PositionSide.SHORT
 
         return None
 
     def _get_exit_signal(self, i, tp, sl):
+        return self._get_tp_sl_exit_signal(i, tp, sl)
 
-        if not self.in_position:
-            return None
-
-        position = self.position
-
-        high_price = self._trade_df.iloc[i]["High"]
-        low_price = self._trade_df.iloc[i]["Low"]
-
-        if position.side == PositionSide.LONG:
-
-            if low_price <= position.entry_price * (1 - sl):
-                return ExitReason.STOP_LOSS
-
-            if high_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-        else:
-
-            if high_price >= position.entry_price * (1 + sl):
-                return ExitReason.STOP_LOSS
-
-            if low_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-        return None
-
-    def _get_ma_exit_signal(self, i):
+    def _get_pre_open_exit_signal(self, i):
 
         if not self.in_position:
             return None
@@ -2962,7 +2947,7 @@ class Hybrid(Strategy):
             print("❌ ERROR: price must be of Close, Open, High or Low")
             return False
 
-        if not isinstance(rsi_threshold, int) or not 0 <= rsi_threshold <= 100:
+        if isinstance(rsi_threshold, bool) or not isinstance(rsi_threshold, Integral) or not 0 <= rsi_threshold <= 100:
             print("❌ ERROR: rsi_threshold must be an integer between 0 and 100")
             return False
 
@@ -2975,10 +2960,21 @@ class Hybrid(Strategy):
         if not self.__add_ema(price, ema_window):
             return False
 
+        trade_data = self._data.dropna(
+            subset=[
+                "MACD",
+                "Signal",
+                f"RSI-{rsi_window}",
+                f"EMA-{ema_window}"
+            ]
+        ).copy()
+
+        if not self._set_trade_data(trade_data):
+            return False
+        
         if not self._init_backtest(initial_capital, tp, sl, commission_rate):
             return False
         
-        self._trade_df = self._data.dropna(subset=["MACD", "Signal", f"RSI-{rsi_window}", f"EMA-{ema_window}"]).copy()
         self._price = price
         self._ema_window = ema_window
         self._rsi_threshold = rsi_threshold
@@ -3013,13 +3009,63 @@ class Hybrid(Strategy):
             print("❌ ERROR: fast_ema must be smaller than slow_ema")
             return False
 
-        fast = self._data[price].ewm(span=fast_ema, adjust=False).mean()
-        slow = self._data[price].ewm(span=slow_ema, adjust=False).mean()
-        macd = fast - slow
-        signal = macd.ewm(span=signal_ema, adjust=False).mean()
+        timestamps = self._data.index
+        previous_timestamps = timestamps.to_series().shift(1)
 
-        self._data[f"MACD"] = macd
-        self._data[f"Signal"] = signal
+        if self._timeframe == "1m":
+            expected_timestamps = previous_timestamps + pd.DateOffset(months=1)
+        else:
+            expected_timestamps = previous_timestamps + self._timeframe_delta
+
+        new_segment = timestamps.to_series().ne(expected_timestamps)
+        groups = new_segment.cumsum()
+
+        fast = self._data[price].groupby(
+            groups,
+            sort=False
+        ).transform(
+            lambda segment: segment.ewm(
+                span=fast_ema,
+                adjust=False
+            ).mean()
+        )
+
+        slow = self._data[price].groupby(
+            groups,
+            sort=False
+        ).transform(
+            lambda segment: segment.ewm(
+                span=slow_ema,
+                adjust=False
+            ).mean()
+        )
+
+        macd = fast - slow
+
+        signal = macd.groupby(
+            groups,
+            sort=False
+        ).transform(
+            lambda segment: segment.ewm(
+                span=signal_ema,
+                adjust=False
+            ).mean()
+        )
+
+        warmup = 5 * max(fast_ema, slow_ema, signal_ema)
+
+        segment_positions = groups.groupby(
+            groups,
+            sort=False
+        ).cumcount()
+
+        warmup_mask = segment_positions < warmup
+
+        macd = macd.mask(warmup_mask)
+        signal = signal.mask(warmup_mask)
+
+        self._data["MACD"] = macd
+        self._data["Signal"] = signal
 
         return True
 
@@ -3029,30 +3075,68 @@ class Hybrid(Strategy):
             print("❌ ERROR: rsi_window must be a positive integer")
             return False
 
-        if price in self._PRICE_TYPE:
-            delta = self._data[price].diff()
-            gain = delta.where(delta > 0, 0)
-            loss = -delta.where(delta < 0, 0)
-            
-            average_gain = gain.ewm(alpha=1/rsi_window, adjust=False).mean()
-            average_loss = loss.ewm(alpha=1/rsi_window, adjust=False).mean()
-            
-            rs = average_gain.div(average_loss)
+        timestamps = self._data.index
+        previous_timestamps = timestamps.to_series().shift(1)
 
+        if self._timeframe == "1m":
+            expected_timestamps = previous_timestamps + pd.DateOffset(months=1)
+        else:
+            expected_timestamps = previous_timestamps + self._timeframe_delta
+
+        new_segment = timestamps.to_series().ne(expected_timestamps)
+        groups = new_segment.cumsum()
+
+        def calculate_rsi(segment):
+
+            delta = segment.diff()
+
+            gain = delta.clip(lower=0)
+            loss = -delta.clip(upper=0)
+
+            average_gain = gain.copy()
+            average_loss = loss.copy()
+
+            average_gain.iloc[:rsi_window] = float("nan")
+            average_loss.iloc[:rsi_window] = float("nan")
+
+            if len(segment) > rsi_window:
+
+                average_gain.iloc[rsi_window] = gain.iloc[1:rsi_window + 1].mean()
+                average_loss.iloc[rsi_window] = loss.iloc[1:rsi_window + 1].mean()
+
+            average_gain = average_gain.ewm(
+                alpha=1 / rsi_window,
+                adjust=False
+            ).mean()
+
+            average_loss = average_loss.ewm(
+                alpha=1 / rsi_window,
+                adjust=False
+            ).mean()
+
+            rs = average_gain / average_loss
             rsi = 100 - (100 / (1 + rs))
 
             rsi = rsi.mask(
-                (average_gain == 0) & (average_loss == 0),
-                50.0
+                (average_loss == 0) & (average_gain > 0),
+                100
             )
 
-            self._data[f"RSI-{rsi_window}"] = rsi
+            rsi = rsi.mask(
+                (average_gain == 0) & (average_loss == 0),
+                50
+            )
 
-            return True
-            
-        print("❌ ERROR: price must be of Close, Open, High or Low")
-        
-        return False
+            return rsi
+
+        rsi = self._data[price].groupby(
+            groups,
+            sort=False
+        ).transform(calculate_rsi)
+
+        self._data[f"RSI-{rsi_window}"] = rsi
+
+        return True
 
     def __add_ema(self, price, ema_window):
 
@@ -3060,12 +3144,38 @@ class Hybrid(Strategy):
             print("❌ ERROR: ema_window must be a positive integer")
             return False
 
-        if price in self._PRICE_TYPE:
+        timestamps = self._data.index
+        previous_timestamps = timestamps.to_series().shift(1)
 
-            self._data[f"EMA-{ema_window}"] = self._data[price].ewm(span=ema_window, adjust=False).mean()
+        if self._timeframe == "1m":
+            expected_timestamps = previous_timestamps + pd.DateOffset(months=1)
+        else:
+            expected_timestamps = previous_timestamps + self._timeframe_delta
 
-            return True
-        
-        print("❌ ERROR: price must be of Close, Open, High or Low")
-        
-        return False
+        new_segment = timestamps.to_series().ne(expected_timestamps)
+        groups = new_segment.cumsum()
+
+        ema = self._data[price].groupby(
+            groups,
+            sort=False
+        ).transform(
+            lambda segment: segment.ewm(
+                span=ema_window,
+                adjust=False
+            ).mean()
+        )
+
+        warmup = 5 * ema_window
+
+        segment_positions = groups.groupby(
+            groups,
+            sort=False
+        ).cumcount()
+
+        warmup_mask = segment_positions < warmup
+
+        ema = ema.mask(warmup_mask)
+
+        self._data[f"EMA-{ema_window}"] = ema
+
+        return True
