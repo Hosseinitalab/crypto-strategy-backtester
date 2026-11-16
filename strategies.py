@@ -2122,8 +2122,8 @@ class MovingAverage(Strategy):
 
         return True
         
-    def __test_crossover(self, price:str, windows:tuple[int, int]):
-        
+    def __test_crossover(self, price: str, windows: tuple[int, int]):
+
         if not isinstance(price, str) or price not in self._PRICE_TYPE:
             print("❌ ERROR: Price must be one of Low, High, Open or Close")
             return False
@@ -2133,11 +2133,7 @@ class MovingAverage(Strategy):
             return False
 
         if len(windows) != 2:
-            print("❌ ERROR: prediction failed. crossover must have 2 elements")
-            return False
-
-        if windows[0] == windows[1]:
-            print("❌ ERROR: SMA windows must be different")
+            print("❌ ERROR: crossover must have exactly 2 elements")
             return False
 
         if not all(
@@ -2150,7 +2146,12 @@ class MovingAverage(Strategy):
             print("❌ ERROR: Windows must be positive integers")
             return False
 
+        if windows[0] == windows[1]:
+            print("❌ ERROR: SMA windows must be different")
+            return False
+
         short_window, long_window = sorted(windows)
+
         short_column = f"SMA-{price}-{short_window}"
         long_column = f"SMA-{price}-{long_window}"
 
@@ -2217,7 +2218,7 @@ class BollingerBand(Strategy):
             print("❌ ERROR: Data is not ready")
             return False
 
-        if price not in self._PRICE_TYPE:
+        if not isinstance(price, str) or price not in self._PRICE_TYPE:
             print("❌ ERROR: price must be Close, Open, High or Low")
             return False
         
@@ -2400,7 +2401,7 @@ class BollingerBand(Strategy):
             print("❌ ERROR: num_std_dev must be a finite positive number")
             return False
 
-        if price not in self._PRICE_TYPE:
+        if not isinstance(price, str) or price not in self._PRICE_TYPE:
             print("❌ ERROR: Unsupported price type")
             return False
 
@@ -2518,7 +2519,7 @@ class RSI(Strategy):
             print("❌ ERROR: Data is not ready")
             return False
 
-        if price not in self._PRICE_TYPE:
+        if not isinstance(price, str) or price not in self._PRICE_TYPE:
             print("❌ ERROR: price must be Close, Open, High or Low")
             return False
 
@@ -2670,7 +2671,7 @@ class RSI(Strategy):
             print("❌ ERROR: window must be a positive integer")
             return False
 
-        if price not in self._PRICE_TYPE:
+        if not isinstance(price, str) or price not in self._PRICE_TYPE:
             print("❌ ERROR: price must be Close, Open, High or Low")
             return False
 
@@ -2948,6 +2949,9 @@ class DonchianChannel(Strategy):
         lower_channel = f"LowerChannel-{window}"
         middle_channel = f"MiddleChannel-{window}"
 
+        if not self._init_backtest(initial_capital, tp, sl, commission_rate):
+            return False
+
         trade_data = self._data.dropna(
             subset=[upper_channel, lower_channel, middle_channel]
         ).copy()
@@ -2957,9 +2961,6 @@ class DonchianChannel(Strategy):
 
         if len(self._trade_df) < 3:
             print("❌ ERROR: Not enough valid data for backtesting")
-            return False
-
-        if not self._init_backtest(initial_capital, tp, sl, commission_rate):
             return False
         
         self._window = window
@@ -3082,7 +3083,7 @@ class MACD(Strategy):
             print("❌ ERROR: Data is not ready")
             return False
 
-        if price not in self._PRICE_TYPE:
+        if not isinstance(price, str) or price not in self._PRICE_TYPE:
             print("❌ ERROR: price must be of Close, Open, High or Low")
             return False
 
@@ -3311,7 +3312,7 @@ class Hybrid(Strategy):
             print("❌ ERROR: Data is not ready")
             return False
 
-        if price not in self._PRICE_TYPE:
+        if not isinstance(price, str) or price not in self._PRICE_TYPE:
             print("❌ ERROR: price must be of Close, Open, High or Low")
             return False
 
@@ -3337,10 +3338,10 @@ class Hybrid(Strategy):
             ]
         ).copy()
 
-        if not self._set_trade_data(trade_data):
-            return False
-        
         if not self._init_backtest(initial_capital, tp, sl, commission_rate):
+            return False
+
+        if not self._set_trade_data(trade_data):
             return False
         
         self._price = price
