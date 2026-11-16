@@ -1923,7 +1923,7 @@ class MovingAverage(Strategy):
         # Validate inputs and identify missing SMA columns.
         for price, window_list in sma_list.items():
 
-            if price not in self._PRICE_TYPE:
+            if not isinstance(price, str) or price not in self._PRICE_TYPE:
                 print(f"❌ ERROR: Unsupported price type: {price}")
                 return False
 
