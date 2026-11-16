@@ -114,9 +114,17 @@ class Position:
     @staticmethod
     def _validate_price(price: float):
 
-        if not isfinite(price) or price <= 0:
-            raise ValueError("price must be finite and greater than zero")
+        if (
+            isinstance(price, bool)
+            or not isinstance(price, Real)
+        ):
+            raise TypeError("price must be a real number")
 
+        if not isfinite(price) or price <= 0:
+            raise ValueError(
+                "price must be finite and greater than zero"
+            )
+        
     def unrealized_pnl(self, price: float) -> float:
         self._validate_price(price)
         pnl = (
@@ -138,30 +146,18 @@ class Position:
         return self.size * self.entry_price
 
     @property
-    def liquidation_price(self) -> float:
+    def liquidation_price(self):
 
         entry_value = self.notional_value
         margin = self.margin
         maintenance_rate = self.maintenance_margin_rate
-        liquidation_fee_rate = self.liquidation_fee_rate
-        exit_commission_rate = self.exit_commission_rate
 
         if self.side == PositionSide.LONG:
-            denominator = (
-                1
-                - maintenance_rate
-                - liquidation_fee_rate
-                - exit_commission_rate
-            )
+            denominator = 1 - maintenance_rate
             price = (entry_value - margin) / (self.size * denominator)
 
         else:
-            denominator = (
-                1
-                + maintenance_rate
-                + liquidation_fee_rate
-                + exit_commission_rate
-            )
+            denominator = 1 + maintenance_rate
             price = (entry_value + margin) / (self.size * denominator)
 
         if not isfinite(price) or price < 0:
@@ -1153,13 +1149,31 @@ class Strategy:
             # -----------------------------------------
 
             if self.in_position:
-
-                # Check for a TP/SL gap at Open
                 exit_reason = self._get_open_exit_signal(i, tp, sl)
-
+                
                 if exit_reason:
 
-                    exit_price = self._get_exit_price(i, exit_reason)
+                    if exit_reason == ExitReason.LIQUIDATION:
+
+                        liquidation_price = self.position.liquidation_price
+
+                        if self.position.side == PositionSide.LONG:
+                            exit_price = (
+                                open_price
+                                if open_price <= liquidation_price
+                                else liquidation_price
+                            )
+
+                        else:
+                            exit_price = (
+                                open_price
+                                if open_price >= liquidation_price
+                                else liquidation_price
+                            )
+
+                    else:
+                        exit_price = self._get_exit_price(i, exit_reason)
+
                     result = self._close_position(exit_price, exit_reason)
                     self._record_trade(result, date)
 
@@ -1254,11 +1268,7 @@ class Strategy:
         size = notional_value / price
         commission = notional_value * commission_rate
 
-        self._statistics["capital"] -= margin + commission
-        self._statistics["commission-paid"] += commission
-        self._statistics["total-fees-paid"] += commission
-
-        return Position(
+        position = Position(
             side=side,
             entry_price=price,
             size=size,
@@ -1266,18 +1276,26 @@ class Strategy:
             entry_commission=commission,
             leverage=leverage,
             exit_commission_rate=commission_rate
-        )  
+        )
+
+        self._statistics["capital"] -= margin + commission
+        self._statistics["commission-paid"] += commission
+        self._statistics["total-fees-paid"] += commission
+
+        return position 
 
     def _close_position(self, exit_price: float, exit_reason: ExitReason):
 
         if not self.in_position:
             raise RuntimeError("Cannot close a position when no position is open")
 
+        if not isinstance(exit_reason, ExitReason):
+            raise TypeError("exit_reason must be an ExitReason")
 
         position = self.position
+        gross_pnl = position.gross_pnl(exit_price)
         exit_value = position.size * exit_price
         exit_commission = exit_value * position.exit_commission_rate
-        gross_pnl = position.gross_pnl(exit_price)
         liquidation_fee = (
             exit_value * position.liquidation_fee_rate
             if exit_reason == ExitReason.LIQUIDATION
@@ -1290,31 +1308,39 @@ class Strategy:
             - exit_commission
             - liquidation_fee
         )
-        new_margin = (
+
+        raw_margin = (
             position.margin
             + gross_pnl
             - exit_commission
             - liquidation_fee
         )
-        self._statistics["commission-paid"] += exit_commission
-        self._statistics["total-fees-paid"] += exit_commission
-        self._statistics["liquidation-fee-paid"] += liquidation_fee
-        self._statistics["total-fees-paid"] += liquidation_fee
-        self._statistics["capital"] += new_margin
 
-        trade_return = (net_pnl / position.margin) * 100
-        account_impact = (net_pnl / self._statistics["initial-capital"]) * 100
+        new_margin = (
+            max(0.0, raw_margin)
+            if exit_reason == ExitReason.LIQUIDATION
+            else raw_margin
+        )
 
-        if trade_return > 0:
-            self._statistics["winning-trade"] += 1
-        elif trade_return < 0:
-            self._statistics["losing-trade"] += 1
-        else:
-            self._statistics["breakeven-trade"] += 1
+        trade_return = (
+            (
+                new_margin
+                - position.margin
+                - position.entry_commission
+            )
+            / position.margin
+        ) * 100
 
-        self.position = None
+        account_impact = (
+            (
+                new_margin
+                - position.margin
+                - position.entry_commission
+            )
+            / self._statistics["initial-capital"]
+        ) * 100
 
-        return TradeResult(
+        result = TradeResult(
             exit_price=exit_price,
             gross_pnl=gross_pnl,
             entry_commission=position.entry_commission,
@@ -1325,6 +1351,23 @@ class Strategy:
             reason=exit_reason,
             liquidation_fee=liquidation_fee
         )
+
+        self._statistics["commission-paid"] += exit_commission
+        self._statistics["total-fees-paid"] += exit_commission
+        self._statistics["liquidation-fee-paid"] += liquidation_fee
+        self._statistics["total-fees-paid"] += liquidation_fee
+        self._statistics["capital"] += new_margin
+
+        if trade_return > 0:
+            self._statistics["winning-trade"] += 1
+        elif trade_return < 0:
+            self._statistics["losing-trade"] += 1
+        else:
+            self._statistics["breakeven-trade"] += 1
+
+        self.position = None
+
+        return result
 
     def _record_entry(self, entry_price: float, date, side: PositionSide):
         
@@ -1488,10 +1531,12 @@ class Strategy:
             isinstance(final_capital, bool)
             or not isinstance(final_capital, Real)
             or not isfinite(final_capital)
-            or final_capital <= 0
+            or final_capital < 0
         ):
-            raise RuntimeError("Final capital must be a finite positive number")
-
+            raise RuntimeError(
+                "Final capital must be a finite non-negative number"
+            )
+        
         # Calculate final performance metrics.
         self._statistics["total-return"] = (
             (final_capital - initial_capital) / initial_capital
@@ -1695,6 +1740,14 @@ class Strategy:
                 print(f"❌ ERROR: {name} must be a finite number")
                 return False
         
+        if long_leverage < 1:
+            print("❌ ERROR: long_leverage must be greater than or equal to 1")
+            return False
+
+        if short_leverage < 1:
+            print("❌ ERROR: short_leverage must be greater than or equal to 1")
+            return False
+
         if not 0 < margin_portion <= 1:
             print("❌ ERROR: margin_portion must be between 0 and 1")
             return False
@@ -2138,9 +2191,6 @@ class BollingerBand(Strategy):
         if exit_reason is not None:
             return exit_reason
 
-        if not self._is_consecutive_candles(i):
-            return None
-
         if not self.in_position:
             return None
 
@@ -2183,29 +2233,7 @@ class BollingerBand(Strategy):
         return None
 
     def _get_entry_candle_exit_signal(self, i, tp, sl):
-
-        position = self.position
-
-        high_price = self._trade_df["High"].iloc[i]
-        low_price = self._trade_df["Low"].iloc[i]
-
-        if position.side == PositionSide.LONG:
-
-            if low_price <= position.entry_price * (1 - sl):
-                return ExitReason.STOP_LOSS
-
-            if high_price >= position.entry_price * (1 + tp):
-                return ExitReason.TAKE_PROFIT
-
-        else:
-
-            if high_price >= position.entry_price * (1 + sl):
-                return ExitReason.STOP_LOSS
-
-            if low_price <= position.entry_price * (1 - tp):
-                return ExitReason.TAKE_PROFIT
-
-        return None
+        return self._get_tp_sl_exit_signal(i, tp, sl)
 
     def _get_exit_signal(self, i, tp, sl):
 
@@ -2218,10 +2246,6 @@ class BollingerBand(Strategy):
             return None
 
         position = self.position
-
-        # Bollinger reversion requires consecutive candles
-        if not self._is_consecutive_candles(i):
-            return None
 
         sma_column = f"SMA-{self._price}-{self._window}"
         previous_sma = self._trade_df[sma_column].iloc[i - 1]
@@ -2501,21 +2525,17 @@ class RSI(Strategy):
 
     def _get_exit_signal(self, i, tp, sl):
 
-        exit_reason = self._get_tp_sl_exit_signal(i, tp, sl)
+        return self._get_tp_sl_exit_signal(i, tp, sl)
 
-        if exit_reason:
-            return exit_reason
+    def _get_pre_open_exit_signal(self, i):
 
         if not self.in_position:
-            return None
-
-        if not self._is_consecutive_candles(i):
             return None
 
         position = self.position
 
         rsi_column = f"RSI-{self._price}-{self._window}"
-        previous_rsi = self._trade_df[rsi_column].iloc[i - 1]
+        previous_rsi = self._trade_df[rsi_column].iloc[i]
 
         if position.side == PositionSide.LONG:
 
@@ -2732,10 +2752,9 @@ class DonchianChannel(Strategy):
 
     def _get_exit_signal(self, i, tp, sl):
 
-        exit_reason = self._get_tp_sl_exit_signal(i, tp, sl)
+        return self._get_tp_sl_exit_signal(i, tp, sl)
 
-        if exit_reason:
-            return exit_reason
+    def _get_pre_open_exit_signal(self, i):
 
         if not self.in_position:
             return None
@@ -2743,14 +2762,11 @@ class DonchianChannel(Strategy):
         position = self.position
         mband = f"MiddleChannel-{self._window}"
 
-        if not self._is_consecutive_candles(i - 1):
-            return None
-
         if not self._is_consecutive_candles(i):
             return None
 
-        previous_close = self._trade_df["Close"].iloc[i - 1]
-        previous_mband = self._trade_df[mband].iloc[i - 1]
+        previous_close = self._trade_df["Close"].iloc[i]
+        previous_mband = self._trade_df[mband].iloc[i]
 
         if position.side == PositionSide.LONG:
 
@@ -2914,25 +2930,20 @@ class MACD(Strategy):
         return None
 
     def _get_exit_signal(self, i, tp, sl):
+        return self._get_tp_sl_exit_signal(i, tp, sl)
 
-        exit_reason = self._get_tp_sl_exit_signal(i, tp, sl)
-
-        if exit_reason:
-            return exit_reason
+    def _get_pre_open_exit_signal(self, i):
 
         if not self.in_position:
             return None
 
         position = self.position
 
-        new_signal = self._trade_df.iloc[i - 1]["Signal"]
-        old_signal = self._trade_df.iloc[i - 2]["Signal"]
+        new_signal = self._trade_df.iloc[i]["Signal"]
+        old_signal = self._trade_df.iloc[i - 1]["Signal"]
 
-        new_macd = self._trade_df.iloc[i - 1]["MACD"]
-        old_macd = self._trade_df.iloc[i - 2]["MACD"]
-
-        if not self._is_consecutive_candles(i - 1):
-            return None
+        new_macd = self._trade_df.iloc[i]["MACD"]
+        old_macd = self._trade_df.iloc[i - 1]["MACD"]
 
         if not self._is_consecutive_candles(i):
             return None
@@ -2948,7 +2959,7 @@ class MACD(Strategy):
                 return ExitReason.MACD_CROSS_UP
 
         return None
-
+    
     def _get_exit_price(self, i, exit_reason):
 
         row = self._trade_df.iloc[i]
@@ -3159,6 +3170,9 @@ class Hybrid(Strategy):
     def _get_pre_open_exit_signal(self, i):
 
         if not self.in_position:
+            return None
+
+        if not self._is_consecutive_candles(i):
             return None
 
         new_signal = self._trade_df.iloc[i]["Signal"]
@@ -3454,56 +3468,4 @@ class Hybrid(Strategy):
         self._data[f"EMA-{ema_window}"] = ema
 
         return True
-
-
-import pandas as pd
-
-
-import pandas as pd
-
-
-requested_start = pd.Timestamp(
-    "2026-03-31",
-    tz="UTC"
-)
-
-fetch_start = (
-    requested_start - pd.DateOffset(months=2)
-)
-
-print("Requested start:", requested_start)
-print("Calculated fetch start:", fetch_start)
-
-# Simulate Binance monthly candle boundaries.
-monthly_candles = pd.date_range(
-    start="2026-02-01",
-    end="2026-05-01",
-    freq="MS",
-    tz="UTC"
-)
-
-warmup_data = monthly_candles[
-    monthly_candles < requested_start
-]
-
-trading_data = monthly_candles[
-    monthly_candles >= requested_start
-]
-
-print("Warm-up candles:", list(warmup_data))
-print("Trading candles:", list(trading_data))
-
-assert fetch_start == pd.Timestamp(
-    "2026-01-31",
-    tz="UTC"
-)
-
-assert len(warmup_data) == 2
-
-assert trading_data[0] == pd.Timestamp(
-    "2026-04-01",
-    tz="UTC"
-)
-
-print("Month-end boundary test passed!")
 
