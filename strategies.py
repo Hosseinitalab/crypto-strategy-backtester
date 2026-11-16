@@ -826,23 +826,23 @@ class ConnectBinance:
 
             # Validate timestamps returned in the current batch.
             try:
-                batch_close_times = []
+                batch_open_times = []
 
                 for kline in klines:
-                    close_time = kline[6]
+                    open_time = kline[0]
 
-                    if isinstance(close_time, bool):
+                    if isinstance(open_time, bool):
                         raise ValueError("Boolean timestamp")
 
-                    timestamp = int(close_time)
+                    timestamp = int(open_time)
 
-                    if str(close_time).strip() != str(timestamp):
+                    if str(open_time).strip() != str(timestamp):
                         raise ValueError("Non-integer timestamp")
 
-                    batch_close_times.append(timestamp)
+                    batch_open_times.append(timestamp)
 
             except (TypeError, ValueError, OverflowError):
-                print("❌ ERROR: Invalid candle close time received from Binance")
+                print("❌ ERROR: Invalid candle open time received from Binance")
                 return None
 
             # Check chronological order within the batch.
@@ -873,12 +873,23 @@ class ConnectBinance:
             all_klines.extend(klines)
 
             try:
-                batch_close_times = [
-                    int(kline[6]) for kline in klines
-                ]
+                batch_close_times = []
 
-            except (TypeError, ValueError, IndexError):
-                print("❌ ERROR: Invalid candle close time")
+                for kline in klines:
+                    close_time = kline[6]
+
+                    if isinstance(close_time, bool):
+                        raise ValueError("Boolean timestamp")
+
+                    timestamp = int(close_time)
+
+                    if str(close_time).strip() != str(timestamp):
+                        raise ValueError("Non-integer timestamp")
+
+                    batch_close_times.append(timestamp)
+
+            except (TypeError, ValueError, OverflowError):
+                print("❌ ERROR: Invalid candle close time received from Binance")
                 return None
 
             if any(
@@ -887,8 +898,14 @@ class ConnectBinance:
                     batch_open_times,
                     batch_close_times
                 )
+            ) or any(
+                current <= previous
+                for previous, current in zip(
+                    batch_close_times,
+                    batch_close_times[1:]
+                )
             ):
-                print("❌ ERROR: Invalid candle time range")
+                print("❌ ERROR: Invalid candle time range or order")
                 return None
 
             last_close_time = batch_close_times[-1]
@@ -1296,6 +1313,12 @@ class Strategy:
         size = notional_value / price
         commission = notional_value * commission_rate
 
+        if not all(
+            isfinite(value) and value > 0
+            for value in (notional_value, size)
+        ) or not isfinite(commission) or commission < 0:
+            raise ArithmeticError("Invalid position calculations")
+
         position = Position(
             side=side,
             entry_price=price,
@@ -1306,7 +1329,12 @@ class Strategy:
             exit_commission_rate=commission_rate
         )
 
-        self._statistics["capital"] -= margin + commission
+        new_capital = self._statistics["capital"] - margin - commission
+
+        if not isfinite(new_capital) or new_capital < 0:
+            raise ArithmeticError("Invalid account capital after opening position")
+
+        self._statistics["capital"] = new_capital
         self._statistics["commission-paid"] += commission
         self._statistics["total-fees-paid"] += commission
 
@@ -1321,9 +1349,11 @@ class Strategy:
             raise TypeError("exit_reason must be an ExitReason")
 
         position = self.position
+
         gross_pnl = position.gross_pnl(exit_price)
         exit_value = position.size * exit_price
         exit_commission = exit_value * position.exit_commission_rate
+
         liquidation_fee = (
             exit_value * position.liquidation_fee_rate
             if exit_reason == ExitReason.LIQUIDATION
@@ -1380,15 +1410,19 @@ class Strategy:
             liquidation_fee=liquidation_fee
         )
 
-        self._statistics["commission-paid"] += exit_commission
-        self._statistics["total-fees-paid"] += exit_commission
-        self._statistics["liquidation-fee-paid"] += liquidation_fee
-        self._statistics["total-fees-paid"] += liquidation_fee
         new_capital = self._statistics["capital"] + new_margin
+
         if not isfinite(new_capital) or new_capital < 0:
             raise ArithmeticError("Invalid account capital after closing position")
-        
-        self._statistics["capital"] += new_margin
+
+        # Update account statistics
+        self._statistics["commission-paid"] += exit_commission
+        self._statistics["total-fees-paid"] += exit_commission
+
+        self._statistics["liquidation-fee-paid"] += liquidation_fee
+        self._statistics["total-fees-paid"] += liquidation_fee
+
+        self._statistics["capital"] = new_capital
 
         if trade_return > 0:
             self._statistics["winning-trade"] += 1
@@ -1801,15 +1835,15 @@ class Strategy:
             print("❌ ERROR: initial_capital must be greater than Zero")
             return False
 
-        if not 0 < tp <= 1:
+        if not 0 < tp < 1:
             print("❌ ERROR: tp must be between 0 and 1")
             return False
 
-        if not 0 < sl <= 1:
+        if not 0 < sl < 1:
             print("❌ ERROR: sl must be between 0 and 1")
             return False
 
-        if not 0 <= commission_rate < 1:
+        if not 0 <= commission_rate < 0.99:
             print("❌ ERROR: commission_rate must be between 0 and 1")
             return False
 
@@ -3513,4 +3547,3 @@ class Hybrid(Strategy):
         self._data[f"EMA-{ema_window}"] = ema
 
         return True
-
