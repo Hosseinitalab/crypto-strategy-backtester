@@ -14,7 +14,6 @@ import numpy as np
 import time
 
 from threading import Lock
-from enum import Enum
 from math import isfinite, isclose
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
@@ -29,11 +28,32 @@ class Position:
     size: float
     margin: float
     entry_commission: float
+    leverage: float = 1.0
+    maintenance_margin_rate: float = 0.005
+    liquidation_fee_rate: float = 0.005
+    exit_commission_rate: float = 0.001
 
     def __post_init__(self):
 
         if not isinstance(self.side, PositionSide):
             raise TypeError("side must be a PositionSide")
+
+        numeric_fields = (
+            self.entry_price,
+            self.size,
+            self.margin,
+            self.entry_commission,
+            self.leverage,
+            self.maintenance_margin_rate,
+            self.liquidation_fee_rate,
+            self.exit_commission_rate,
+        )
+
+        if not all(
+            isinstance(value, Real) and not isinstance(value, bool)
+            for value in numeric_fields
+        ):
+            raise TypeError("All numeric fields must be real numbers")
 
         if not all(
             isfinite(value) and value > 0
@@ -52,8 +72,44 @@ class Position:
                 "entry_commission must be finite and non-negative"
             )
 
-        if self.entry_commission > self.margin:
-            raise ValueError("entry_commission cannot exceed margin")
+        if not isfinite(self.leverage) or self.leverage < 1:
+            raise ValueError("leverage must be finite and >= 1")
+
+        actual_leverage = (self.size * self.entry_price) / self.margin
+
+        if not isclose(
+            self.leverage,
+            actual_leverage,
+            rel_tol=1e-9,
+            abs_tol=1e-9
+        ):
+            raise ValueError(
+                "leverage does not match the position's actual leverage"
+            )
+
+        if not isfinite(self.maintenance_margin_rate) or not 0 <= self.maintenance_margin_rate < 1:
+            raise ValueError("maintenance_margin_rate must be between 0 and 1")
+
+        if not isfinite(self.liquidation_fee_rate) or not 0 <= self.liquidation_fee_rate < 1:
+            raise ValueError("liquidation_fee_rate must be between 0 and 1")
+
+        if (
+            not isfinite(self.exit_commission_rate)
+            or not 0 <= self.exit_commission_rate < 1
+        ):
+            raise ValueError(
+                "exit_commission_rate must be between 0 and 1"
+            )
+
+        if (
+            self.maintenance_margin_rate
+            + self.liquidation_fee_rate
+            + self.exit_commission_rate >= 1
+        ):
+            raise ValueError(
+                "maintenance_margin_rate + liquidation_fee_rate "
+                "+ exit_commission_rate must be less than 1"
+            )
 
     @staticmethod
     def _validate_price(price: float):
@@ -77,6 +133,42 @@ class Position:
     def gross_pnl(self, exit_price: float) -> float:
         return self.unrealized_pnl(exit_price)
 
+    @property
+    def notional_value(self) -> float:
+        return self.size * self.entry_price
+
+    @property
+    def liquidation_price(self) -> float:
+
+        entry_value = self.notional_value
+        margin = self.margin
+        maintenance_rate = self.maintenance_margin_rate
+        liquidation_fee_rate = self.liquidation_fee_rate
+        exit_commission_rate = self.exit_commission_rate
+
+        if self.side == PositionSide.LONG:
+            denominator = (
+                1
+                - maintenance_rate
+                - liquidation_fee_rate
+                - exit_commission_rate
+            )
+            price = (entry_value - margin) / (self.size * denominator)
+
+        else:
+            denominator = (
+                1
+                + maintenance_rate
+                + liquidation_fee_rate
+                + exit_commission_rate
+            )
+            price = (entry_value + margin) / (self.size * denominator)
+
+        if not isfinite(price) or price < 0:
+            raise ArithmeticError("Invalid liquidation price")
+
+        return price
+
 @dataclass
 class TradeResult:
 
@@ -88,6 +180,7 @@ class TradeResult:
     trade_return: float
     account_impact: float
     reason: ExitReason
+    liquidation_fee: float = 0.0
 
     def __post_init__(self):
 
@@ -102,6 +195,7 @@ class TradeResult:
             self.net_pnl,
             self.trade_return,
             self.account_impact,
+            self.liquidation_fee,
         )
 
         if not all(
@@ -129,17 +223,23 @@ class TradeResult:
             for value in (
                 self.entry_commission,
                 self.exit_commission,
+                self.liquidation_fee,
             )
         ):
-            raise ValueError("Commissions must be finite and non-negative")
-
+            raise ValueError("Fees must be finite and non-negative")
+        
         if not isclose(
             self.net_pnl,
-            self.gross_pnl - self.entry_commission - self.exit_commission,
+            (
+                self.gross_pnl
+                - self.entry_commission
+                - self.exit_commission
+                - self.liquidation_fee
+            ),
             rel_tol=1e-9,
             abs_tol=1e-9
         ):
-            raise ValueError("net_pnl does not match gross_pnl and commissions")
+            raise ValueError("net_pnl does not match gross_pnl and fees")
 
 
 class ConnectBinance:
@@ -637,12 +737,15 @@ class ConnectBinance:
             print("❌ ERROR: No completed candles available")
             return False
 
+        start_ms = self._requested_start.value // 1_000_000
+        stop_ms = self._requested_stop.value // 1_000_000
+
         self.data = self.indicator_data.loc[
             (
-                self.indicator_data["Open Time"] >= self._requested_start
+                self.indicator_data["Open Time"] >= start_ms
             )
             & (
-                self.indicator_data["Close Time"] < self._requested_stop
+                self.indicator_data["Close Time"] < stop_ms
             )
         ].copy()
 
@@ -928,21 +1031,24 @@ class Strategy:
     _PRICE_TYPE = ("Open", "Close", "High", "Low")
 
     _TRADE = {
-        "position-type": None,
-        "entry-date": None,
-        "entry-price": 0.0,
-        "exit-date": None,
-        "exit-price": 0.0,
         "position-size": 0.0,
         "margin": 0.0,
+        "leverage": 0.0,
+        "notional-value": 0.0,
         "reason": "",
         "gross-pnl": 0.0,
         "entry-commission": 0.0,
         "exit-commission": 0.0,
+        "liquidation-fee": 0.0,
         "total-commission": 0.0,
+        "total-fees": 0.0,
         "net-pnl": 0.0,
         "trade-return": 0.0,
         "account-impact": 0.0,
+        "entry-price": 0.0,
+        "exit-price": 0.0,
+        "entry-date": None,
+        "exit-date": None,
     }
 
     def __init__(self, info:ConnectBinance):
@@ -1021,6 +1127,10 @@ class Strategy:
         print(f"❇️ Total Return: {self._statistics['total-return']:.2f} %")
         print(f"❇️ Total Trades: {self._statistics['total-trade']} (Winning: {self._statistics['winning-trade']} | Losing: {self._statistics['losing-trade']})")
         print(f"❇️ Win-Rate: {self._statistics['win-rate']:.2f} %")
+        print(f"❇️ Commission Paid: {self._statistics['commission-paid']:.4f} $")
+        print(f"❇️ Liquidation Fees Paid: {self._statistics['liquidation-fee-paid']:.4f} $")
+        print(f"❇️ Total Fees Paid: {self._statistics['total-fees-paid']:.4f} $")
+
 
         return True
 
@@ -1050,7 +1160,7 @@ class Strategy:
                 if exit_reason:
 
                     exit_price = self._get_exit_price(i, exit_reason)
-                    result = self._close_position(exit_price, exit_reason, commission_rate)
+                    result = self._close_position(exit_price, exit_reason)
                     self._record_trade(result, date)
 
                 else:
@@ -1062,7 +1172,7 @@ class Strategy:
 
                         if exit_reason:
 
-                            result = self._close_position(open_price, exit_reason, commission_rate)
+                            result = self._close_position(open_price, exit_reason)
                             self._record_trade(result, date)
 
                     if self.in_position:
@@ -1072,7 +1182,7 @@ class Strategy:
 
                         if exit_reason:
                             exit_price = self._get_exit_price(i, exit_reason)
-                            result = self._close_position(exit_price, exit_reason, commission_rate)
+                            result = self._close_position(exit_price, exit_reason)
                             self._record_trade(result, date)
 
             # -----------------------------------------
@@ -1097,7 +1207,7 @@ class Strategy:
                     if exit_reason:
 
                         exit_price = self._get_exit_price(i, exit_reason)
-                        result = self._close_position(exit_price, exit_reason, commission_rate)
+                        result = self._close_position(exit_price, exit_reason)
                         self._record_trade(result, date)
 
             # -----------------------------------------
@@ -1109,11 +1219,7 @@ class Strategy:
 
             if i == len(self._trade_df) - 1 and self.in_position:
 
-                result = self._close_position(
-                    close_price,
-                    ExitReason.FINAL_PRICE,
-                    commission_rate
-                )
+                result = self._close_position(close_price, ExitReason.FINAL_PRICE)
 
                 self._record_trade(result, date)
 
@@ -1129,23 +1235,40 @@ class Strategy:
         self._finalize_backtest()
         return True
     
-    def _open_position(self, side: PositionSide, price: float, margin_portion: float, commission_rate: float):
+    def _open_position(
+        self,
+        side: PositionSide,
+        price: float,
+        margin_portion: float,
+        commission_rate: float
+    ):
         margin = self._statistics["capital"] * margin_portion
-        commission = margin * commission_rate
-        size = margin / price
+
+        leverage = (
+            self._statistics["long-leverage"]
+            if side == PositionSide.LONG
+            else self._statistics["short-leverage"]
+        )
+
+        notional_value = margin * leverage
+        size = notional_value / price
+        commission = notional_value * commission_rate
 
         self._statistics["capital"] -= margin + commission
         self._statistics["commission-paid"] += commission
+        self._statistics["total-fees-paid"] += commission
 
         return Position(
             side=side,
             entry_price=price,
             size=size,
             margin=margin,
-            entry_commission=commission
-        )    
+            entry_commission=commission,
+            leverage=leverage,
+            exit_commission_rate=commission_rate
+        )  
 
-    def _close_position(self, exit_price: float, exit_reason: ExitReason, commission_rate: float):
+    def _close_position(self, exit_price: float, exit_reason: ExitReason):
 
         if not self.in_position:
             raise RuntimeError("Cannot close a position when no position is open")
@@ -1153,13 +1276,30 @@ class Strategy:
 
         position = self.position
         exit_value = position.size * exit_price
-        exit_commission = exit_value * commission_rate
+        exit_commission = exit_value * position.exit_commission_rate
         gross_pnl = position.gross_pnl(exit_price)
-        net_pnl = gross_pnl - position.entry_commission - exit_commission
+        liquidation_fee = (
+            exit_value * position.liquidation_fee_rate
+            if exit_reason == ExitReason.LIQUIDATION
+            else 0.0
+        )
 
-        new_margin = position.margin + gross_pnl - exit_commission
-
+        net_pnl = (
+            gross_pnl
+            - position.entry_commission
+            - exit_commission
+            - liquidation_fee
+        )
+        new_margin = (
+            position.margin
+            + gross_pnl
+            - exit_commission
+            - liquidation_fee
+        )
         self._statistics["commission-paid"] += exit_commission
+        self._statistics["total-fees-paid"] += exit_commission
+        self._statistics["liquidation-fee-paid"] += liquidation_fee
+        self._statistics["total-fees-paid"] += liquidation_fee
         self._statistics["capital"] += new_margin
 
         trade_return = (net_pnl / position.margin) * 100
@@ -1182,18 +1322,23 @@ class Strategy:
             net_pnl=net_pnl,
             trade_return=trade_return,
             account_impact=account_impact,
-            reason=exit_reason
+            reason=exit_reason,
+            liquidation_fee=liquidation_fee
         )
 
     def _record_entry(self, entry_price: float, date, side: PositionSide):
+        
         self._statistics["total-trade"] += 1
         self._current_trade["entry-date"] = date
         self._current_trade["entry-price"] = entry_price
         self._current_trade["position-type"] = side.value
         self._current_trade["position-size"] = self.position.size
         self._current_trade["margin"] = self.position.margin
+        self._current_trade["leverage"] = self.position.leverage
+        self._current_trade["notional-value"] = self.position.notional_value
 
     def _record_trade(self, result: TradeResult, date):
+
         self._current_trade["exit-date"] = date
         self._current_trade["exit-price"] = result.exit_price
         self._current_trade["reason"] = result.reason.value
@@ -1201,9 +1346,18 @@ class Strategy:
         self._current_trade["gross-pnl"] = result.gross_pnl
         self._current_trade["entry-commission"] = result.entry_commission
         self._current_trade["exit-commission"] = result.exit_commission
+        self._current_trade["liquidation-fee"] = result.liquidation_fee
+
         self._current_trade["total-commission"] = (
             result.entry_commission + result.exit_commission
         )
+
+        self._current_trade["total-fees"] = (
+            result.entry_commission
+            + result.exit_commission
+            + result.liquidation_fee
+        )
+
         self._current_trade["net-pnl"] = result.net_pnl
 
         self._current_trade["trade-return"] = result.trade_return
@@ -1223,6 +1377,7 @@ class Strategy:
         self._equity_curve.append(current_equity)
 
     def _reset_backtest(self):
+
         self._statistics = {
             "initial-capital": 0,
             "capital": 0,
@@ -1230,6 +1385,8 @@ class Strategy:
             "sl": 0.0,
             "commission-rate": 0.0,
             "commission-paid": 0.0,
+            "liquidation-fee-paid": 0.0,
+            "total-fees-paid": 0.0,
             "win-rate": 0.0,
             "total-trade": 0,
             "winning-trade": 0,
@@ -1243,8 +1400,15 @@ class Strategy:
         self._current_trade = self._TRADE.copy()
         self.position = None
 
-    def _init_backtest(self, initial_capital: float, tp: float, sl: float, commission_rate: float) -> bool:
-
+    def _init_backtest(
+        self,
+        initial_capital,
+        tp,
+        sl,
+        commission_rate,
+        long_leverage=1.0,
+        short_leverage=1.0
+    ):
         if not self._ready:
             print("❌ ERROR: Data is not ready")
             return False
@@ -1256,6 +1420,9 @@ class Strategy:
         self._statistics["tp"] = tp
         self._statistics["sl"] = sl
         self._statistics["commission-rate"] = commission_rate
+        self._statistics["long-leverage"] = long_leverage
+        self._statistics["short-leverage"] = short_leverage
+        
 
         self._equity_curve = [initial_capital] * 2
 
@@ -1353,6 +1520,11 @@ class Strategy:
         if not self.in_position:
             return None
 
+        liquidation_signal = self._get_liquidation_signal(i, check_open=True)
+
+        if liquidation_signal is not None:
+            return liquidation_signal
+
         position = self.position
         open_price = self._trade_df["Open"].iloc[i]
 
@@ -1380,10 +1552,48 @@ class Strategy:
 
         return None
 
+    def _get_liquidation_signal(self, i, check_open=False):
+
+        if not self.in_position:
+            return None
+
+        position = self.position
+        liquidation_price = position.liquidation_price
+
+        if check_open:
+            open_price = self._trade_df["Open"].iloc[i]
+
+            if position.side == PositionSide.LONG:
+                if open_price <= liquidation_price:
+                    return ExitReason.LIQUIDATION
+
+            else:
+                if open_price >= liquidation_price:
+                    return ExitReason.LIQUIDATION
+
+        else:
+            high_price = self._trade_df["High"].iloc[i]
+            low_price = self._trade_df["Low"].iloc[i]
+
+            if position.side == PositionSide.LONG:
+                if low_price <= liquidation_price:
+                    return ExitReason.LIQUIDATION
+
+            else:
+                if high_price >= liquidation_price:
+                    return ExitReason.LIQUIDATION
+
+        return None
+
     def _get_tp_sl_exit_signal(self, i, tp, sl):
 
         if not self.in_position:
             return None
+
+        liquidation_signal = self._get_liquidation_signal(i)
+
+        if liquidation_signal is not None:
+            return liquidation_signal
 
         position = self.position
 
@@ -1456,14 +1666,23 @@ class Strategy:
         return self.position is not None
 
     @staticmethod
-    def check_inputs(initial_capital, margin_portion, tp, sl, commission_rate):
-        
+    def check_inputs(
+        initial_capital,
+        margin_portion,
+        tp,
+        sl,
+        commission_rate,
+        long_leverage=1.0,
+        short_leverage=1.0
+    ):        
         values = {
             "initial_capital": initial_capital,
             "margin_portion": margin_portion,
             "tp": tp,
             "sl": sl,
-            "commission_rate": commission_rate
+            "commission_rate": commission_rate,
+            "long_leverage": long_leverage,
+            "short_leverage": short_leverage,
         }
 
         for name, value in values.items():
@@ -1496,10 +1715,11 @@ class Strategy:
             print("❌ ERROR: commission_rate must be between 0 and 1")
             return False
 
-        max_margin_portion = 1 / (1 + commission_rate)
+        max_leverage = max(long_leverage, short_leverage)
+        max_margin_portion = 1 / (1 + max_leverage * commission_rate)
 
         if margin_portion > max_margin_portion:
-            print(f"❌ ERROR: margin_portion is too high. Maximum allowed is {max_margin_portion:.4f} for the given commission_rate.")
+            print("❌ ERROR: margin_portion is too large for the selected leverage")
             return False
 
         return True
@@ -1513,15 +1733,42 @@ class MovingAverage(Strategy):
         super().__init__(info)
         self._sma = self.__init_sma()
         
-    def trade(self, price:str, windows:tuple[int, int], margin_portion:float=0.2, initial_capital:int=1000, tp:float=0.05, sl:float=0.02, commission_rate:float=0.001):
-        
+    def trade(
+        self,
+        price: str,
+        windows: tuple[int, int],
+        margin_portion: float = 0.2,
+        initial_capital: int = 1000,
+        tp: float = 0.05,
+        sl: float = 0.02,
+        commission_rate: float = 0.001,
+        long_leverage: float = 1.0,
+        short_leverage: float = 1.0
+    ):        
 
-        if not self.check_inputs(initial_capital, margin_portion, tp, sl, commission_rate):
+        if not self.check_inputs(
+            initial_capital,
+            margin_portion,
+            tp,
+            sl,
+            commission_rate,
+            long_leverage,
+            short_leverage
+        ):
             return False
         
         print("✨ Start Trading ....")
         
-        if not self.__init_backtest(initial_capital, price, windows, tp, sl, commission_rate):
+        if not self.__init_backtest(
+            initial_capital,
+            price,
+            windows,
+            tp,
+            sl,
+            commission_rate,
+            long_leverage,
+            short_leverage
+        ):
             return False
 
         if not self._run_backtest(margin_portion, tp, sl, commission_rate):
@@ -1625,6 +1872,10 @@ class MovingAverage(Strategy):
     def _get_exit_price(self, i, exit_reason):
 
         position = self.position
+
+        if exit_reason == ExitReason.LIQUIDATION:
+            return position.liquidation_price
+
         open_price = self._trade_df["Open"].iloc[i]
 
         tp = self._statistics["tp"]
@@ -1685,10 +1936,10 @@ class MovingAverage(Strategy):
         timestamps = self._data.index
         previous_timestamps = timestamps.to_series().shift(1)
 
-        if self._timeframe_label == "1m":
-            expected_timestamps = (previous_timestamps + pd.DateOffset(months=1))
+        if self._timeframe == "1m":
+            expected_timestamps = previous_timestamps + pd.DateOffset(months=1)
         else:
-            expected_timestamps = (previous_timestamps + self._timeframe_delta)
+            expected_timestamps = previous_timestamps + self._timeframe_delta
 
         # Identify the beginning of each continuous segment
         new_segment = timestamps.to_series().ne(expected_timestamps)
@@ -1699,8 +1950,17 @@ class MovingAverage(Strategy):
         # Calculate SMA independently within each segment
         return price.groupby(groups, sort=False).transform(lambda segment: segment.rolling(window=window).mean())
 
-    def __init_backtest(self, initial_capital, price, windows, tp, sl, commission_rate):
-
+    def __init_backtest(
+        self,
+        initial_capital,
+        price,
+        windows,
+        tp,
+        sl,
+        commission_rate,
+        long_leverage,
+        short_leverage
+    ):
         if not self._ready:
             print("❌ ERROR: Data is not ready")
             return False
@@ -1708,7 +1968,7 @@ class MovingAverage(Strategy):
         if not self.__test_crossover(price, windows):
             return False
 
-        if not self._init_backtest(initial_capital, tp, sl, commission_rate):
+        if not self._init_backtest(initial_capital, tp, sl, commission_rate, long_leverage, short_leverage):
             return False
 
         short_window, long_window = sorted(windows) 
@@ -1985,6 +2245,9 @@ class BollingerBand(Strategy):
 
         row = self._trade_df.iloc[i]
         position = self.position
+
+        if exit_reason == ExitReason.LIQUIDATION:
+            return position.liquidation_price
 
         if exit_reason in (
             ExitReason.BOLLINGER_UPWARD_REVERSION,
@@ -2271,6 +2534,9 @@ class RSI(Strategy):
         row = self._trade_df.iloc[i]
         position = self.position
 
+        if exit_reason == ExitReason.LIQUIDATION:
+            return position.liquidation_price
+
         if exit_reason in (
             ExitReason.RSI_OVERBOUGHT,
             ExitReason.RSI_OVERSOLD,
@@ -2506,6 +2772,9 @@ class DonchianChannel(Strategy):
         row = self._trade_df.iloc[i]
         position = self.position
 
+        if exit_reason == ExitReason.LIQUIDATION:
+            return position.liquidation_price
+
         # Middle Channel exits are confirmed at candle Open.
         if exit_reason in (
             ExitReason.DONCHIAN_MIDDLE_CROSS_DOWN,
@@ -2684,6 +2953,9 @@ class MACD(Strategy):
 
         row = self._trade_df.iloc[i]
         position = self.position
+
+        if exit_reason == ExitReason.LIQUIDATION:
+            return position.liquidation_price
 
         # MACD crossover exits are confirmed at the candle Open.
         if exit_reason in (
@@ -2914,6 +3186,9 @@ class Hybrid(Strategy):
 
         row = self._trade_df.iloc[i]
         position = self.position
+
+        if exit_reason == ExitReason.LIQUIDATION:
+            return position.liquidation_price
 
         if position.side == PositionSide.LONG:
 
@@ -3179,3 +3454,56 @@ class Hybrid(Strategy):
         self._data[f"EMA-{ema_window}"] = ema
 
         return True
+
+
+import pandas as pd
+
+
+import pandas as pd
+
+
+requested_start = pd.Timestamp(
+    "2026-03-31",
+    tz="UTC"
+)
+
+fetch_start = (
+    requested_start - pd.DateOffset(months=2)
+)
+
+print("Requested start:", requested_start)
+print("Calculated fetch start:", fetch_start)
+
+# Simulate Binance monthly candle boundaries.
+monthly_candles = pd.date_range(
+    start="2026-02-01",
+    end="2026-05-01",
+    freq="MS",
+    tz="UTC"
+)
+
+warmup_data = monthly_candles[
+    monthly_candles < requested_start
+]
+
+trading_data = monthly_candles[
+    monthly_candles >= requested_start
+]
+
+print("Warm-up candles:", list(warmup_data))
+print("Trading candles:", list(trading_data))
+
+assert fetch_start == pd.Timestamp(
+    "2026-01-31",
+    tz="UTC"
+)
+
+assert len(warmup_data) == 2
+
+assert trading_data[0] == pd.Timestamp(
+    "2026-04-01",
+    tz="UTC"
+)
+
+print("Month-end boundary test passed!")
+

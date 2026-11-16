@@ -19,3 +19,5 @@ class ExitReason(Enum):
     MACD_CROSS_UP = "Upward MACD Cross"
     MACD_CROSS_DOWN = "Downward MACD Cross"
     FINAL_PRICE = "Final Price"
+    LIQUIDATION = "Liquidation"
+    
