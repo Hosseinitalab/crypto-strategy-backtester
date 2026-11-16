@@ -442,6 +442,14 @@ class ConnectBinance:
             print("❌ ERROR: No data was received from Binance")
             return False
 
+        if not isinstance(self.data.index, pd.DatetimeIndex):
+            print("❌ ERROR: DataFrame index must be a DatetimeIndex")
+            return False
+
+        if self.data.index.tz is None or str(self.data.index.tz) != "UTC":
+            print("❌ ERROR: DataFrame index must use UTC timezone")
+            return False
+
         required_columns = [
             "Open Time",
             "Open",
@@ -1356,6 +1364,10 @@ class Strategy:
         self._statistics["total-fees-paid"] += exit_commission
         self._statistics["liquidation-fee-paid"] += liquidation_fee
         self._statistics["total-fees-paid"] += liquidation_fee
+        new_capital = self._statistics["capital"] + new_margin
+        if not isfinite(new_capital) or new_capital < 0:
+            raise ArithmeticError("Invalid account capital after closing position")
+        
         self._statistics["capital"] += new_margin
 
         if trade_return > 0:
@@ -1381,6 +1393,9 @@ class Strategy:
         self._current_trade["notional-value"] = self.position.notional_value
 
     def _record_trade(self, result: TradeResult, date):
+
+        if not isinstance(result, TradeResult):
+            raise TypeError("result must be a TradeResult")
 
         self._current_trade["exit-date"] = date
         self._current_trade["exit-price"] = result.exit_price
@@ -1410,15 +1425,19 @@ class Strategy:
         self._current_trade = self._TRADE.copy()
 
     def _update_equity(self, current_price: float):
+
         if self.in_position:
             unrealized_pnl = self.position.unrealized_pnl(current_price)
             current_equity = self._statistics["capital"] + self.position.margin + unrealized_pnl
         
         else:
             current_equity = self._statistics["capital"]
-        
-        self._equity_curve.append(current_equity)
 
+        if not isfinite(current_equity) or current_equity < 0:
+            raise ArithmeticError("Invalid equity value")
+
+        self._equity_curve.append(current_equity)
+        
     def _reset_backtest(self):
 
         self._statistics = {
@@ -1538,15 +1557,21 @@ class Strategy:
             )
         
         # Calculate final performance metrics.
-        self._statistics["total-return"] = (
+        total_return = (
             (final_capital - initial_capital) / initial_capital
         ) * 100
 
-        self._statistics["win-rate"] = (
+        win_rate = (
             (self._statistics["winning-trade"] / total_trades) * 100
             if total_trades > 0
-            else 0
+            else 0.0
         )
+
+        if not isfinite(total_return) or not isfinite(win_rate):
+            raise ArithmeticError("Final performance metrics must be finite")
+
+        self._statistics["total-return"] = total_return
+        self._statistics["win-rate"] = win_rate
 
     def _is_consecutive_candles(self, i):
 
