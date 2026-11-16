@@ -395,8 +395,12 @@ class ConnectBinance:
         self.data["Date"] = pd.to_datetime(self.data["Open Time"], unit="ms", utc=True)
         self.data.index = self.data["Date"]
         self.data.index.name = "Date"
+
         for column in ("Open", "High", "Low", "Close", "Volume"):
-            self.data[column] = self.data[column].astype(float)
+            self.data[column] = pd.to_numeric(
+                self.data[column],
+                errors="coerce"
+            )
 
     def _check_timeframe(self, timeframe):
         if timeframe not in ConnectBinance._TIMEFRAMES:
@@ -586,11 +590,19 @@ class ConnectBinance:
             print("❌ ERROR: Invalid currency symbol")
             return False
 
+        if not isinstance(self._start_time, (str, pd.Timestamp)):
+            print("❌ ERROR: start_time must be a string or Timestamp")
+            return False
+
+        if not isinstance(self._stop_time, (str, pd.Timestamp)):
+            print("❌ ERROR: stop_time must be a string or Timestamp")
+            return False
+
         try:
             start_time = pd.to_datetime(self._start_time, utc=True)
             stop_time = pd.to_datetime(self._stop_time, utc=True)
 
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             print("❌ ERROR: Invalid start_time or stop_time")
             return False
 
@@ -676,9 +688,9 @@ class ConnectBinance:
 
                     if (
                         not isinstance(exchange_info, dict)
-                        or "status" not in exchange_info
+                        or not isinstance(exchange_info.get("status"), str)
+                        or not exchange_info["status"]
                     ):
-
                         print(
                             "❌ ERROR: Invalid symbol information received from Binance"
                         )
@@ -814,12 +826,23 @@ class ConnectBinance:
 
             # Validate timestamps returned in the current batch.
             try:
-                batch_open_times = [
-                    int(kline[0]) for kline in klines
-                ]
+                batch_close_times = []
 
-            except (TypeError, ValueError, IndexError):
-                print("❌ ERROR: Invalid kline data received from Binance")
+                for kline in klines:
+                    close_time = kline[6]
+
+                    if isinstance(close_time, bool):
+                        raise ValueError("Boolean timestamp")
+
+                    timestamp = int(close_time)
+
+                    if str(close_time).strip() != str(timestamp):
+                        raise ValueError("Non-integer timestamp")
+
+                    batch_close_times.append(timestamp)
+
+            except (TypeError, ValueError, OverflowError):
+                print("❌ ERROR: Invalid candle close time received from Binance")
                 return None
 
             # Check chronological order within the batch.
@@ -895,6 +918,8 @@ class ConnectBinance:
                 with self._KLINE_REQUEST_LOCK:
 
                     self._wait_for_kline_request_slot()
+
+                    type(self)._LAST_KLINE_REQUEST_TIME = time.monotonic()
 
                     return self._get_client().get_klines(
                         symbol=self._currency,
@@ -990,12 +1015,11 @@ class ConnectBinance:
 
     def _wait_for_kline_request_slot(self):
 
-        current_time = time.monotonic()
-
         last_request_time = type(self)._LAST_KLINE_REQUEST_TIME
 
         if last_request_time is not None:
 
+            current_time = time.monotonic()
             elapsed = current_time - last_request_time
 
             remaining = (
@@ -1003,13 +1027,9 @@ class ConnectBinance:
                 + self._KLINE_REQUEST_SAFETY_MARGIN
                 - elapsed
             )
+
             if remaining > 0:
-
                 time.sleep(remaining)
-
-                current_time = time.monotonic()
-
-        type(self)._LAST_KLINE_REQUEST_TIME = current_time
 
     def __getstate__(self):
         state = self.__dict__.copy()
