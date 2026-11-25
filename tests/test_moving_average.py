@@ -22,6 +22,11 @@ def moving_average_strategy():
         }
     )
 
+    instance._price_data = {
+        column: instance._trade_df[column].to_numpy()
+        for column in ("Open", "High", "Low", "Close")
+    }
+
     instance._statistics = {
         "tp": 0.05,
         "sl": 0.02,
@@ -235,6 +240,11 @@ def moving_average_backtest_runner():
         ),
     )
 
+    instance._price_data = {
+        column: instance._trade_df[column].to_numpy()
+        for column in ("Open", "High", "Low", "Close")
+    }
+
     instance.position = None
     instance._equity_curve = [1000.0, 1000.0]
     instance._trades_info = []
@@ -410,6 +420,12 @@ def test_backtest_opens_and_closes_consecutive_positions(
 
     strategy._trade_df.loc[last_index] = strategy._trade_df.iloc[-1].copy()
     strategy._trade_df.loc[last_index, "Close"] = 105.0
+
+    # Synchronize price arrays with the updated DataFrame.
+    strategy._price_data = {
+        column: strategy._trade_df[column].to_numpy()
+        for column in ("Open", "High", "Low", "Close")
+    }
 
     # Candle 0 -> 1: bullish crossover (LONG entry).
     strategy._trade_df.loc[
@@ -702,7 +718,7 @@ def test_calculate_sma_resets_after_time_gap(sma_strategy):
 def test_calculate_sma_uses_month_offset_for_one_month_timeframe(
     sma_strategy,
 ):
-    sma_strategy._timeframe = "1m"
+    sma_strategy._timeframe = "1M"
 
     sma_strategy._data.index = pd.DatetimeIndex(
         [

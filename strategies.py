@@ -1626,8 +1626,8 @@ class Strategy:
 
     def _is_consecutive_candles(self, i):
 
-        return self._trade_groups[i] == self._trade_groups[i - 1]
-
+        return bool(self._trade_groups[i] == self._trade_groups[i - 1])
+    
     def _get_candle_groups(self, index=None):
 
         if index is None:
@@ -1636,7 +1636,7 @@ class Strategy:
         timestamps = index.to_series()
         previous_timestamps = timestamps.shift(1)
 
-        if self._timeframe == "1m":
+        if self._timeframe == "1M":
             expected_timestamps = (
                 previous_timestamps + pd.DateOffset(months=1)
             )
@@ -2154,9 +2154,6 @@ class MovingAverage(Strategy):
             subset=[sma_short, sma_long]
         ).copy()
 
-        if not self._set_trade_data(trade_data):
-            return False
-
         if not self._init_backtest(
             initial_capital,
             tp,
@@ -2166,11 +2163,15 @@ class MovingAverage(Strategy):
             short_leverage
         ):
             return False
-        
+
+        if not self._set_trade_data(trade_data):
+            return False
+
         self._windows = (short_window, long_window)
         self._price = price
-
-        self._statistics["crossover"] = f"{price} {short_window}-{long_window}"
+        self._statistics["crossover"] = (
+            f"{price} {short_window}-{long_window}"
+        )
 
         return True
         

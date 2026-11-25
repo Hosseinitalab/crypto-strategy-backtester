@@ -620,6 +620,11 @@ def test_run_backtest_with_long_entry(signal_strategy):
         index=dates,
     )
 
+    signal_strategy._price_data = {
+        column: signal_strategy._trade_df[column].to_numpy()
+        for column in ("Open", "High", "Low", "Close")
+    }
+
     signal_strategy.entry_signals = {
         1: PositionSide.LONG,
     }
@@ -660,6 +665,7 @@ def strategy():
         "capital": 1000.0,
     }
     instance._trades_info = []
+    instance._trade_df = None
     instance.position = None
     return instance
 
@@ -1573,6 +1579,18 @@ def signal_strategy(trading_strategy):
     trading_strategy._timeframe = "1h"
     trading_strategy._timeframe_delta = pd.Timedelta(hours=1)
 
+    trading_strategy._price_data = {
+        column: trading_strategy._trade_df[column].to_numpy()
+        for column in ("Open", "High", "Low", "Close")
+    }
+
+    trading_strategy._trade_groups = (
+        Strategy._get_candle_groups(
+            trading_strategy,
+            trading_strategy._trade_df.index,
+        ).to_numpy()
+    )
+
     return trading_strategy
 
 
@@ -1596,11 +1614,17 @@ def test_is_consecutive_candles_returns_false_for_gap(signal_strategy):
         "2024-01-01 04:00",
     ])
 
+    signal_strategy._trade_groups = (
+        signal_strategy._get_candle_groups(
+            signal_strategy._trade_df.index
+        ).to_numpy()
+    )
+
     assert signal_strategy._is_consecutive_candles(2) is False
 
 
 def test_is_consecutive_candles_uses_month_offset(signal_strategy):
-    signal_strategy._timeframe = "1m"
+    signal_strategy._timeframe = "1M"
     signal_strategy._trade_df.index = pd.DatetimeIndex([
         "2024-01-01",
         "2024-02-01",
@@ -1612,13 +1636,19 @@ def test_is_consecutive_candles_uses_month_offset(signal_strategy):
 
 
 def test_is_consecutive_candles_detects_missing_month(signal_strategy):
-    signal_strategy._timeframe = "1m"
+    signal_strategy._timeframe = "1M"
     signal_strategy._trade_df.index = pd.DatetimeIndex([
         "2024-01-01",
         "2024-02-01",
         "2024-04-01",
         "2024-05-01",
     ])
+
+    signal_strategy._trade_groups = (
+        signal_strategy._get_candle_groups(
+            signal_strategy._trade_df.index
+        ).to_numpy()
+    )
 
     assert signal_strategy._is_consecutive_candles(2) is False
 
@@ -1994,13 +2024,16 @@ def set_trade_data_strategy():
         tz="UTC"
     )
 
-    instance._trade_df = None
+    instance._trade_df = pd.DataFrame()
+
+    instance._timeframe = "1h"
+    instance._timeframe_delta = pd.Timedelta(hours=1)
 
     return instance
 
 
 def make_trade_data(rows):
-    return pd.DataFrame(
+    data = pd.DataFrame(
         [
             {
                 "Open Time": int(
@@ -2018,6 +2051,14 @@ def make_trade_data(rows):
             for open_time, close_time, open_price in rows
         ]
     )
+
+    data.index = pd.to_datetime(
+        data["Open Time"],
+        unit="ms",
+        utc=True,
+    )
+
+    return data
 
 
 def test_set_trade_data_returns_false_for_none(
@@ -2101,9 +2142,9 @@ def test_set_trade_data_creates_independent_copy(
 
     assert set_trade_data_strategy._set_trade_data(data) is True
 
-    data.loc[0, "Close"] = 999
+    data.iloc[0, data.columns.get_loc("Close")] = 999
 
-    assert set_trade_data_strategy._trade_df.loc[0, "Close"] != 999
+    assert set_trade_data_strategy._trade_df["Close"].iloc[0] != 999
 
 
 @pytest.fixture
@@ -2292,6 +2333,11 @@ def backtest_runner():
             tz="UTC",
         ),
     )
+
+    instance._price_data = {
+        column: instance._trade_df[column].to_numpy()
+        for column in ("Open", "High", "Low", "Close")
+    }
 
     instance.position = None
     instance._equity_curve = [1000.0, 1000.0]

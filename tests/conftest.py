@@ -1,62 +1,64 @@
-
 import pandas as pd
 import pytest
 
-from strategies import Strategy
+try:
+    from strategies import Strategy
+except ModuleNotFoundError:
+    Strategy = None
 
 
-class DummyStrategy(Strategy):
+if Strategy is not None:
 
-    _STRATEGY_NAME = "Dummy"
+    class DummyStrategy(Strategy):
 
-    def _get_entry_signal(self, i):
-        return None
+        _STRATEGY_NAME = "Dummy"
 
+        def _get_entry_signal(self, i):
+            return None
 
-@pytest.fixture
-def dummy_strategy():
+    @pytest.fixture
+    def dummy_strategy():
 
-    class DummyInfo:
-        indicator_data = pd.DataFrame()
-        _requested_start = pd.Timestamp("2022-01-01", tz="UTC")
-        _requested_stop = pd.Timestamp("2023-01-01", tz="UTC")
-        _ready = True
-        timeframe = "1h"
-        timeframe_delta = pd.Timedelta(hours=1)
+        class DummyInfo:
+            indicator_data = pd.DataFrame()
+            _requested_start = pd.Timestamp("2022-01-01", tz="UTC")
+            _requested_stop = pd.Timestamp("2023-01-01", tz="UTC")
+            _ready = True
+            timeframe = "1h"
+            timeframe_delta = pd.Timedelta(hours=1)
 
-    return DummyStrategy(DummyInfo())
+        return DummyStrategy(DummyInfo())
 
+    class SignalStrategy(Strategy):
 
-@pytest.fixture
-def signal_strategy():
+        _STRATEGY_NAME = "Signal"
 
-    class DummyInfo:
-        indicator_data = pd.DataFrame()
-        _requested_start = pd.Timestamp("2022-01-01", tz="UTC")
-        _requested_stop = pd.Timestamp("2023-01-01", tz="UTC")
-        _ready = True
-        timeframe = "1h"
-        timeframe_delta = pd.Timedelta(hours=1)
+        def __init__(self, info):
+            super().__init__(info)
+            self.entry_signals = {}
 
-    return SignalStrategy(DummyInfo())
+        def _get_entry_signal(self, i):
+            return self.entry_signals.get(i)
 
+        def _get_exit_signal(self, i, tp, sl):
+            return None
 
-class SignalStrategy(Strategy):
+        def _get_pre_open_exit_signal(self, i):
+            return None
 
-    _STRATEGY_NAME = "Signal"
+        def _get_entry_candle_exit_signal(self, i, tp, sl):
+            return None
 
-    def __init__(self, info):
-        super().__init__(info)
-        self.entry_signals = {}
+    @pytest.fixture
+    def signal_strategy():
 
-    def _get_entry_signal(self, i):
-        return self.entry_signals.get(i)
+        class DummyInfo:
+            indicator_data = pd.DataFrame()
+            _requested_start = pd.Timestamp("2022-01-01", tz="UTC")
+            _requested_stop = pd.Timestamp("2023-01-01", tz="UTC")
+            _ready = True
+            timeframe = "1h"
+            timeframe_delta = pd.Timedelta(hours=1)
 
-    def _get_exit_signal(self, i, tp, sl):
-        return None
-
-    def _get_pre_open_exit_signal(self, i):
-        return None
-
-    def _get_entry_candle_exit_signal(self, i, tp, sl):
-        return None
+        return SignalStrategy(DummyInfo())
+    
