@@ -11,3 +11,8 @@ htmlcov/
 # Project data
 *.pkl
 config.py
+
+# Python packaging
+*.egg-info/
+build/
+dist/
