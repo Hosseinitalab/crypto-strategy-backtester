@@ -162,3 +162,47 @@ def test_non_numeric_commission_rate(rate):
 def test_non_numeric_slippage_rate(rate):
     with pytest.raises(TypeError):
         ExecutionSimulator(slippage_rate=rate)
+
+
+def test_executed_price_overflow_raises_value_error(long_order):
+    simulator = ExecutionSimulator(
+        commission_rate=0.0,
+        slippage_rate=0.5,
+    )
+
+    with pytest.raises(ValueError):
+        simulator.execute(long_order, 1e308)
+
+
+def test_slippage_overflow_raises_value_error(long_order):
+    simulator = ExecutionSimulator(
+        commission_rate=0.0,
+        slippage_rate=0.5,
+    )
+
+    large_order = Order(
+        side=PositionSide.LONG,
+        order_type=OrderType.MARKET,
+        quantity=1e308,
+    )
+
+    with pytest.raises(ValueError):
+        simulator.execute(large_order, 1e308)
+
+
+def test_commission_overflow_raises_value_error(long_order):
+    simulator = ExecutionSimulator(
+        commission_rate=0.5,
+        slippage_rate=0.0,
+    )
+
+    large_order = Order(
+        side=PositionSide.LONG,
+        order_type=OrderType.MARKET,
+        quantity=1e308,
+    )
+
+    with pytest.raises(ValueError):
+        simulator.execute(large_order, 1e308)
+
+

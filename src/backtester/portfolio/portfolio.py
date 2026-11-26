@@ -1,0 +1,437 @@
+
+from backtester.portfolio.models import EquityPoint, Trade
+from backtester.portfolio.position import Position
+
+from math import isfinite
+from numbers import Real
+from datetime import datetime
+
+from backtester.core.exceptions import (
+    InvalidParameterError,
+    InvalidStateError,
+)
+from backtester.core.signals import PositionSide, Signal, SignalType
+from backtester.execution.models import ExecutionResult, OrderStatus
+
+
+class Portfolio:
+    """Manage account balance, positions, trades, and equity."""
+
+    def __init__(self, initial_balance: float):
+
+        if isinstance(initial_balance, bool) or not isinstance(
+            initial_balance, Real
+        ):
+            raise TypeError("initial_balance must be a real number")
+
+        if not isfinite(initial_balance) or initial_balance <= 0:
+            raise ValueError(
+                "initial_balance must be finite and greater than zero"
+            )
+
+        self._initial_balance = float(initial_balance)
+        self._balance = float(initial_balance)
+
+        self._position: Position | None = None
+        self._trades: list[Trade] = []
+        self._equity_curve: list[EquityPoint] = []
+
+        self._equity = self._balance
+        self._used_margin = 0.0
+        self._free_margin = self._equity
+        self._unrealized_pnl = 0.0
+
+    def open_position(
+        self,
+        signal: Signal,
+        execution_result: ExecutionResult,
+        leverage: float,
+    ) -> None:
+        # Validate portfolio state.
+        if self._position is not None:
+            raise InvalidStateError(
+                "Cannot open a new position while another position is open"
+            )
+
+        # Validate signal.
+        if not isinstance(signal, Signal):
+            raise TypeError("signal must be a Signal")
+
+        if signal.signal_type != SignalType.ENTRY:
+            raise InvalidParameterError(
+                "Only ENTRY signals can open a position"
+            )
+
+        if signal.stop_loss is None:
+            raise InvalidParameterError(
+                "A stop loss is required to open a position"
+            )
+
+        # Validate execution result.
+        if not isinstance(execution_result, ExecutionResult):
+            raise TypeError(
+                "execution_result must be an ExecutionResult"
+            )
+
+        if execution_result.status != OrderStatus.FILLED:
+            raise InvalidStateError(
+                "Cannot open a position with an unfilled order"
+            )
+
+        if execution_result.order.side != signal.side:
+            raise InvalidParameterError(
+                "Execution order side does not match signal side"
+            )
+
+        # Validate leverage.
+        if isinstance(leverage, bool) or not isinstance(leverage, Real):
+            raise TypeError("leverage must be a real number")
+
+        if not isfinite(leverage) or leverage <= 0:
+            raise InvalidParameterError(
+                "leverage must be finite and greater than zero"
+            )
+
+        # Extract execution information.
+        entry_price = execution_result.executed_price
+        entry_commission = execution_result.commission
+        quantity = execution_result.order.quantity
+        stop_loss = signal.stop_loss
+        take_profit = signal.take_profit
+
+        # Validate stop-loss direction against actual execution price.
+        if signal.side == PositionSide.LONG:
+            if stop_loss >= entry_price:
+                raise InvalidParameterError(
+                    "Stop loss must be below entry price for a LONG position"
+                )
+
+            if take_profit is not None and take_profit <= entry_price:
+                raise InvalidParameterError(
+                    "Take profit must be above entry price for a LONG position"
+                )
+
+        elif signal.side == PositionSide.SHORT:
+            if stop_loss <= entry_price:
+                raise InvalidParameterError(
+                    "Stop loss must be above entry price for a SHORT position"
+                )
+
+            if take_profit is not None and take_profit >= entry_price:
+                raise InvalidParameterError(
+                    "Take profit must be below entry price for a SHORT position"
+                )
+
+        # Build the new position before modifying portfolio state.
+        new_position = Position(
+            side=signal.side,
+            quantity=quantity,
+            entry_price=entry_price,
+            entry_timestamp=signal.timestamp,
+            entry_commission=entry_commission,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            leverage=leverage,
+        )
+
+        # Calculate the required margin and resulting account state.
+        new_balance = self._balance - entry_commission
+        required_margin = new_position.margin
+        new_equity = new_balance
+        new_free_margin = new_equity - required_margin
+
+        # Validate calculation results.
+        new_balance = self._validate_finite_result(
+            new_balance, "Balance"
+        )
+        new_equity = self._validate_finite_result(
+            new_equity, "Equity"
+        )
+        new_free_margin = self._validate_finite_result(
+            new_free_margin, "Free margin"
+        )
+
+        if new_free_margin < 0:
+            raise InvalidStateError(
+                "Insufficient free margin to open the position"
+            )
+
+        # Commit the new state.
+        self._balance = new_balance
+        self._position = new_position
+        self._unrealized_pnl = 0.0
+        self._equity = new_equity
+        self._used_margin = required_margin
+        self._free_margin = new_free_margin
+
+    def close_position(
+        self,
+        execution_result: ExecutionResult,
+        exit_timestamp: datetime,
+    ) -> Trade:
+        # Validate portfolio state.
+        if self._position is None:
+            raise InvalidStateError(
+                "Cannot close a position when no position is open"
+            )
+
+        # Validate execution result.
+        if not isinstance(execution_result, ExecutionResult):
+            raise TypeError(
+                "execution_result must be an ExecutionResult"
+            )
+
+        if execution_result.status != OrderStatus.FILLED:
+            raise InvalidStateError(
+                "Cannot close a position with an unfilled order"
+            )
+
+        # Validate exit timestamp.
+        if not isinstance(exit_timestamp, datetime):
+            raise TypeError("exit_timestamp must be a datetime")
+
+        if (
+            exit_timestamp.tzinfo is None
+            or exit_timestamp.utcoffset() is None
+        ):
+            raise InvalidParameterError(
+                "exit_timestamp must be timezone-aware"
+            )
+
+        position = self._position
+
+        if exit_timestamp <= position.entry_timestamp:
+            raise InvalidParameterError(
+                "exit_timestamp must be later than entry_timestamp"
+            )
+
+        # Validate execution order.
+        expected_side = (
+            PositionSide.SHORT
+            if position.side == PositionSide.LONG
+            else PositionSide.LONG
+        )
+
+        if execution_result.order.side != expected_side:
+            raise InvalidParameterError(
+                "Execution order side does not match closing direction"
+            )
+
+        if execution_result.order.quantity != position.quantity:
+            raise InvalidParameterError(
+                "Execution quantity must match position quantity"
+            )
+
+        # Extract execution information.
+        exit_price = execution_result.executed_price
+        exit_commission = execution_result.commission
+
+        # Calculate realized PnL.
+        gross_pnl = position.calculate_unrealized_pnl(exit_price)
+
+        gross_pnl = self._validate_finite_result(
+            gross_pnl, "Gross PnL"
+        )
+
+        new_balance = (
+            self._balance + gross_pnl - exit_commission
+        )
+
+        new_balance = self._validate_finite_result(
+            new_balance, "Balance"
+        )
+
+        # Build the completed trade before modifying portfolio state.
+        trade = Trade(
+            side=position.side,
+            quantity=position.quantity,
+            entry_price=position.entry_price,
+            exit_price=exit_price,
+            entry_timestamp=position.entry_timestamp,
+            exit_timestamp=exit_timestamp,
+            entry_commission=position.entry_commission,
+            exit_commission=exit_commission,
+            leverage=position.leverage,
+            margin=position.margin,
+        )
+
+        # Commit the new state.
+        self._balance = new_balance
+        self._position = None
+
+        self._unrealized_pnl = 0.0
+        self._equity = new_balance
+        self._used_margin = 0.0
+        self._free_margin = new_balance
+
+        self._trades.append(trade)
+
+        return trade
+
+    def update_equity(self, current_price: float) -> None:
+        if isinstance(current_price, bool) or not isinstance(
+            current_price, Real
+        ):
+            raise TypeError("current_price must be a real number")
+
+        if not isfinite(current_price) or current_price <= 0:
+            raise ValueError("current_price must be finite and positive")
+
+        current_price = float(current_price)
+
+        (
+            new_unrealized_pnl,
+            new_equity,
+            new_used_margin,
+            new_free_margin,
+        ) = self._calculate_equity_state(current_price)
+
+        self._unrealized_pnl = new_unrealized_pnl
+        self._equity = new_equity
+        self._used_margin = new_used_margin
+        self._free_margin = new_free_margin
+
+    def record_equity(
+        self,
+        timestamp: datetime,
+        current_price: float,
+    ) -> EquityPoint:
+        """Update portfolio equity and record an equity point."""
+
+        if not isinstance(timestamp, datetime):
+            raise TypeError("timestamp must be a datetime.")
+
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            raise InvalidParameterError(
+                "timestamp must be timezone-aware."
+            )
+
+        if self._equity_curve and timestamp <= self._equity_curve[-1].timestamp:
+            raise InvalidParameterError(
+                "timestamp must be later than the previous equity point."
+            )
+
+        if (
+            isinstance(current_price, bool)
+            or not isinstance(current_price, Real)
+        ):
+            raise TypeError("current_price must be a real number.")
+
+        if not isfinite(current_price) or current_price <= 0:
+            raise ValueError("current_price must be finite and positive.")
+
+        current_price = float(current_price)
+
+        (
+            new_unrealized_pnl,
+            new_equity,
+            new_used_margin,
+            new_free_margin,
+        ) = self._calculate_equity_state(current_price)
+
+        equity_point = EquityPoint(
+            timestamp=timestamp,
+            balance=self._balance,
+            equity=new_equity,
+            used_margin=new_used_margin,
+            free_margin=new_free_margin,
+            unrealized_pnl=new_unrealized_pnl,
+        )
+
+        # Commit state only after successful validation and construction.
+        self._unrealized_pnl = new_unrealized_pnl
+        self._equity = new_equity
+        self._used_margin = new_used_margin
+        self._free_margin = new_free_margin
+
+        self._equity_curve.append(equity_point)
+
+        return equity_point
+
+    def _calculate_equity_state(
+        self,
+        current_price: float,
+    ) -> tuple[float, float, float, float]:
+        """Calculate unrealized PnL, equity, used margin, and free margin."""
+
+        if self._position is None:
+            unrealized_pnl = 0.0
+            equity = self._balance
+            used_margin = 0.0
+            free_margin = equity
+
+        else:
+            unrealized_pnl = self._position.calculate_unrealized_pnl(
+                current_price
+            )
+
+            unrealized_pnl = self._validate_finite_result(
+                unrealized_pnl, "Unrealized PnL"
+            )
+
+            equity = self._balance + unrealized_pnl
+
+            equity = self._validate_finite_result(
+                equity, "Equity"
+            )
+
+            used_margin = self._position.margin
+
+            used_margin = self._validate_finite_result(
+                used_margin, "Used margin"
+            )
+
+            free_margin = equity - used_margin
+
+            free_margin = self._validate_finite_result(
+                free_margin, "Free margin"
+            )
+
+        return unrealized_pnl, equity, used_margin, free_margin
+
+    @staticmethod
+    def _validate_finite_result(value: float, name: str) -> float:
+        if not isfinite(value):
+            raise InvalidStateError(
+                f"{name} calculation resulted in a non-finite value"
+            )
+
+        return value
+
+    @property
+    def initial_balance(self) -> float:
+        return self._initial_balance
+
+    @property
+    def balance(self) -> float:
+        return self._balance
+
+    @property
+    def equity(self) -> float:
+        return self._equity
+
+    @property
+    def used_margin(self) -> float:
+        return self._used_margin
+
+    @property
+    def free_margin(self) -> float:
+        return self._free_margin
+
+    @property
+    def unrealized_pnl(self) -> float:
+        return self._unrealized_pnl
+
+    @property
+    def position(self) -> Position | None:
+        return self._position
+
+    @property
+    def trades(self) -> tuple[Trade, ...]:
+        return tuple(self._trades)
+
+    @property
+    def equity_curve(self) -> tuple[EquityPoint, ...]:
+        return tuple(self._equity_curve)
+
+

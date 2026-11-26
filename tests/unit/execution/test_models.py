@@ -75,14 +75,14 @@ def test_valid_filled_execution_result(order):
         requested_price=100.0,
         executed_price=100.2,
         commission=0.2,
-        slippage=0.2,
+        slippage=0.4,
     )
 
     assert result.status == OrderStatus.FILLED
     assert result.requested_price == 100.0
     assert result.executed_price == 100.2
     assert result.commission == 0.2
-    assert result.slippage == 0.2
+    assert result.slippage == 0.4
 
 
 def test_valid_rejected_execution_result(order):
@@ -166,3 +166,59 @@ def test_invalid_execution_status(order):
             commission=0.0,
             slippage=0.0,
         )
+
+
+def test_rejected_order_with_commission_is_rejected():
+    order = Order(
+        side=PositionSide.LONG,
+        order_type=OrderType.MARKET,
+        quantity=1.0,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="A rejected order cannot have a commission",
+    ):
+        ExecutionResult(
+            order=order,
+            status=OrderStatus.REJECTED,
+            requested_price=100.0,
+            executed_price=None,
+            commission=1.0,
+            slippage=0.0,
+        )
+
+
+def test_rejected_order_with_slippage_is_rejected():
+    order = Order(
+        side=PositionSide.LONG,
+        order_type=OrderType.MARKET,
+        quantity=1.0,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="A rejected order cannot have slippage",
+    ):
+        ExecutionResult(
+            order=order,
+            status=OrderStatus.REJECTED,
+            requested_price=100.0,
+            executed_price=None,
+            commission=0.0,
+            slippage=1.0,
+        )
+
+
+def test_inconsistent_slippage_is_rejected(order):
+    with pytest.raises(ValueError):
+        ExecutionResult(
+            order=order,
+            status=OrderStatus.FILLED,
+            requested_price=100.0,
+            executed_price=100.2,
+            commission=0.2,
+            slippage=0.2,
+        )
+
+

@@ -1,7 +1,7 @@
 
 from dataclasses import dataclass
 from enum import Enum
-from math import isfinite
+from math import isfinite, isclose
 from numbers import Real
 
 from backtester.core.signals import PositionSide
@@ -91,15 +91,43 @@ class ExecutionResult:
                 )
 
         if self.status == OrderStatus.FILLED:
+
             if self.executed_price is None:
                 raise ValueError(
                     "A filled order must have an executed_price"
                 )
 
-        elif self.executed_price is not None:
-            raise ValueError(
-                "A rejected order cannot have an executed_price"
+            expected_slippage = (
+                abs(self.executed_price - self.requested_price)
+                * self.order.quantity
             )
+
+            if not isclose(
+                self.slippage,
+                expected_slippage,
+                rel_tol=1e-9,
+                abs_tol=1e-12,
+            ):
+                raise ValueError(
+                    "slippage must match the absolute price difference "
+                    "multiplied by order quantity"
+                )
+
+        else:
+            if self.executed_price is not None:
+                raise ValueError(
+                    "A rejected order cannot have an executed_price"
+                )
+
+            if self.commission != 0:
+                raise ValueError(
+                    "A rejected order cannot have a commission"
+                )
+
+            if self.slippage != 0:
+                raise ValueError(
+                    "A rejected order cannot have slippage"
+                )
 
         if self.message is not None and not isinstance(self.message, str):
             raise TypeError("message must be a string or None")

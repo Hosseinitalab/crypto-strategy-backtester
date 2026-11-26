@@ -2,6 +2,7 @@
 from math import isfinite
 from numbers import Real
 
+from backtester.core.signals import PositionSide
 from backtester.execution.models import (
     Order,
     OrderStatus,
@@ -47,8 +48,6 @@ class ExecutionSimulator:
 
         if not isfinite(market_price) or market_price <= 0:
             raise ValueError("market_price must be finite and positive")
-
-        from backtester.core.signals import PositionSide
 
         if order.side == PositionSide.LONG:
             executed_price = market_price * (1 + self.slippage_rate)
