@@ -5,6 +5,13 @@ from math import isfinite
 from numbers import Real
 
 
+def _is_finite(value: Real) -> bool:
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
 class SignalType(Enum):
     ENTRY = "entry"
     EXIT = "exit"
@@ -49,7 +56,7 @@ class Signal:
             if isinstance(value, bool) or not isinstance(value, Real):
                 raise TypeError(f"{field_name} must be a real number or None")
 
-            if not isfinite(value):
+            if not _is_finite(value):
                 raise ValueError(f"{field_name} must be finite")
 
             if value <= 0:

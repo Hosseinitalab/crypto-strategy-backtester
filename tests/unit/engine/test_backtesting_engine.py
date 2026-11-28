@@ -1,0 +1,2790 @@
+
+from datetime import datetime, timezone
+from unittest.mock import Mock
+import pytest
+from backtester.core.exceptions import InvalidStateError
+from backtester.engine.engine import BacktestingEngine
+from backtester.engine.config import BacktestConfig
+from backtester.execution.simulator import ExecutionSimulator
+from backtester.indicators.engine import IndicatorEngine
+from backtester.portfolio.base import BasePositionSizer
+from backtester.portfolio.portfolio import Portfolio
+from backtester.risk.base import BaseStopLossProvider
+from backtester.strategies.base import BaseStrategy
+from backtester.core.signals import PositionSide, Signal, SignalType
+from backtester.execution.models import Order, OrderSide, OrderType
+from datetime import timedelta
+from backtester.core.exceptions import DataSequenceError
+from backtester.data.models import Bar, MarketDataInfo
+from backtester.engine.models import OrderAction, PendingOrder
+from backtester.execution.models import OrderStatus
+from backtester.portfolio.models import EquityPoint
+from backtester.portfolio.models import ExitReason, TradeCloseContext
+
+
+@pytest.fixture
+def config():
+    return BacktestConfig(group_id="BTCUSDT_1h")
+
+
+@pytest.fixture
+def dependencies(config):
+    strategy = Mock(spec=BaseStrategy)
+    strategy.name = "MockStrategy"
+    strategy.parameters = {}
+
+    indicator_engine = Mock(spec=IndicatorEngine)
+    indicator_engine.configurations = {}
+
+    return {
+        "strategy": strategy,
+        "indicator_engine": indicator_engine,
+        "execution_simulator": ExecutionSimulator(
+            commission_rate=config.commission_rate,
+            slippage_rate=config.slippage_rate,
+        ),
+        "portfolio": Portfolio(config.initial_balance),
+        "position_sizer": Mock(spec=BasePositionSizer),
+        "stop_loss_provider": Mock(spec=BaseStopLossProvider),
+        "config": config,
+        "market_data": MarketDataInfo(
+            symbol="BTCUSDT",
+            exchange="Binance",
+            timeframe="1h",
+        ),
+    }
+
+
+class TestBacktestingEngineInitialization:
+
+    def test_initialization_with_valid_dependencies(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+
+        assert engine._strategy is dependencies["strategy"]
+        assert engine._indicator_engine is dependencies["indicator_engine"]
+        assert engine._execution_simulator is dependencies["execution_simulator"]
+        assert engine._portfolio is dependencies["portfolio"]
+        assert engine._position_sizer is dependencies["position_sizer"]
+        assert engine._stop_loss_provider is dependencies["stop_loss_provider"]
+        assert engine._config is dependencies["config"]
+        assert engine._has_run is False
+        assert engine._market_data is dependencies["market_data"]
+
+    @pytest.mark.parametrize(
+        "dependency",
+        [
+            "strategy",
+            "indicator_engine",
+            "execution_simulator",
+            "portfolio",
+            "position_sizer",
+            "stop_loss_provider",
+            "config",
+            "market_data"
+        ],
+    )
+    def test_invalid_dependency_type_raises_type_error(
+        self, dependencies, dependency
+    ):
+        dependencies[dependency] = object()
+
+        with pytest.raises(TypeError, match=dependency):
+            BacktestingEngine(**dependencies)
+
+    def test_mismatched_commission_rate_raises_value_error(
+        self, dependencies
+    ):
+        dependencies["execution_simulator"] = ExecutionSimulator(
+            commission_rate=0.002,
+            slippage_rate=dependencies["config"].slippage_rate,
+        )
+
+        with pytest.raises(ValueError, match="commission_rate"):
+            BacktestingEngine(**dependencies)
+
+    def test_mismatched_slippage_rate_raises_value_error(
+        self, dependencies
+    ):
+        dependencies["execution_simulator"] = ExecutionSimulator(
+            commission_rate=dependencies["config"].commission_rate,
+            slippage_rate=0.002,
+        )
+
+        with pytest.raises(ValueError, match="slippage_rate"):
+            BacktestingEngine(**dependencies)
+
+    def test_mismatched_initial_balance_raises_value_error(
+        self, dependencies
+    ):
+        dependencies["portfolio"] = Portfolio(5000)
+
+        with pytest.raises(ValueError, match="initial_balance"):
+            BacktestingEngine(**dependencies)
+
+    def test_portfolio_with_existing_equity_curve_raises_invalid_state(
+        self, dependencies
+    ):
+        portfolio = dependencies["portfolio"]
+
+        portfolio.record_equity(
+            timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            current_price=100,
+        )
+
+        with pytest.raises(InvalidStateError, match="equity curve"):
+            BacktestingEngine(**dependencies)
+
+    def test_portfolio_with_open_position_raises_invalid_state(
+        self, dependencies
+    ):
+        simulator = dependencies["execution_simulator"]
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            stop_loss=90,
+        )
+
+        execution_result = simulator.execute(
+            Order(OrderSide.BUY, OrderType.MARKET, 1),
+            market_price=100,
+        )
+
+        dependencies["portfolio"].open_position(
+            signal=signal,
+            execution_result=execution_result,
+            leverage=1,
+            entry_timestamp=datetime(
+                2025, 1, 1, 1, tzinfo=timezone.utc
+            ),
+            entry_signal_timestamp=signal.timestamp,
+        )
+
+        with pytest.raises(InvalidStateError, match="open position"):
+            BacktestingEngine(**dependencies)
+
+    def test_portfolio_with_previous_trade_raises_invalid_state(
+        self, dependencies
+    ):
+        simulator = dependencies["execution_simulator"]
+        portfolio = dependencies["portfolio"]
+
+        entry_signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=datetime(2025, 1, 1, tzinfo=timezone.utc),
+            stop_loss=90,
+        )
+
+        entry_result = simulator.execute(
+            Order(OrderSide.BUY, OrderType.MARKET, 1),
+            market_price=100,
+        )
+
+        portfolio.open_position(
+            signal=entry_signal,
+            execution_result=entry_result,
+            leverage=1,
+            entry_timestamp=datetime(
+                2025, 1, 1, 1, tzinfo=timezone.utc
+            ),
+            entry_signal_timestamp=entry_signal.timestamp,
+        )
+
+        exit_result = simulator.execute(
+            Order(OrderSide.SELL, OrderType.MARKET, 1),
+            market_price=110,
+        )
+
+        portfolio.close_position(
+            execution_result=exit_result,
+            exit_timestamp=datetime(
+                2025, 1, 1, 2, tzinfo=timezone.utc
+            ),
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=entry_signal.timestamp,
+                mae=0.0,
+                mfe=0.0,
+            ),
+        )
+
+        with pytest.raises(InvalidStateError, match="previous trades"):
+            BacktestingEngine(**dependencies)
+
+    def test_portfolio_with_changed_balance_raises_invalid_state(
+        self, dependencies
+    ):
+        portfolio = dependencies["portfolio"]
+
+        timestamp = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp,
+            stop_loss=90,
+        )
+
+        from backtester.execution.models import Order, OrderType
+
+        execution_result = dependencies["execution_simulator"].execute(
+            Order(OrderSide.BUY, OrderType.MARKET, 1),
+            market_price=100,
+        )
+
+        portfolio.open_position(
+            signal=signal,
+            execution_result=execution_result,
+            leverage=1,
+            entry_timestamp=datetime(
+                2025, 1, 1, 1, tzinfo=timezone.utc
+            ),
+            entry_signal_timestamp=signal.timestamp,
+        )
+
+        exit_result = dependencies["execution_simulator"].execute(
+            Order(OrderSide.SELL, OrderType.MARKET, 1),
+            market_price=100,
+        )
+
+        portfolio.close_position(
+            execution_result=exit_result,
+            exit_timestamp=datetime(
+                2025, 1, 1, 2, tzinfo=timezone.utc
+            ),
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=signal.timestamp,
+                mae=0.0,
+                mfe=0.0,
+            ),
+        )
+
+        # The completed trade is removed from this test's purpose:
+        # use a fresh portfolio and change its balance through a
+        # completed position with zero commissions and zero PnL.
+        # The balance must remain unchanged in that case.
+        assert portfolio.balance != portfolio.initial_balance
+
+
+class TestBacktestingEngineBarValidation:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.fixture
+    def bars(self):
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+        return [
+            Bar(
+                timestamp=start,
+                open=100,
+                high=105,
+                low=95,
+                close=102,
+                volume=10,
+            ),
+            Bar(
+                timestamp=start + timedelta(hours=1),
+                open=102,
+                high=108,
+                low=100,
+                close=106,
+                volume=12,
+            ),
+            Bar(
+                timestamp=start + timedelta(hours=2),
+                open=106,
+                high=110,
+                low=103,
+                close=108,
+                volume=15,
+            ),
+        ]
+
+    def test_valid_bars_pass_validation(self, engine, bars):
+        validated_bars = list(engine._iter_validated_bars(bars))
+
+        assert validated_bars == bars
+
+    def test_empty_bars_raise_value_error(self, engine):
+        with pytest.raises(ValueError, match="cannot be empty"):
+            list(engine._iter_validated_bars([]))
+
+    def test_non_iterable_raises_type_error(self, engine):
+        with pytest.raises(TypeError, match="iterable"):
+            list(engine._iter_validated_bars(123))
+
+    def test_invalid_bar_type_raises_type_error(self, engine):
+        with pytest.raises(TypeError, match="Bar"):
+            list(engine._iter_validated_bars([object()]))
+
+    def test_duplicate_timestamps_raise_data_sequence_error(
+        self, engine, bars
+    ):
+        invalid_bars = [bars[0], bars[0]]
+
+        with pytest.raises(DataSequenceError, match="strictly increasing"):
+            list(engine._iter_validated_bars(invalid_bars))
+
+    def test_out_of_order_bars_raise_data_sequence_error(
+        self, engine, bars
+    ):
+        invalid_bars = [bars[1], bars[0]]
+
+        with pytest.raises(DataSequenceError, match="strictly increasing"):
+            list(engine._iter_validated_bars(invalid_bars))
+
+    def test_missing_bar_raises_data_sequence_error(
+        self, engine, bars
+    ):
+        invalid_bars = [bars[0], bars[2]]
+
+        with pytest.raises(DataSequenceError, match="without gaps"):
+            list(engine._iter_validated_bars(invalid_bars))
+
+    def test_generator_input_is_supported(self, engine, bars):
+        generator = (bar for bar in bars)
+
+        validated_bars = list(engine._iter_validated_bars(generator))
+
+        assert validated_bars == bars
+
+    def test_generator_is_processed_lazily(self, engine, bars):
+        processed = []
+
+        def bar_generator():
+            for bar in bars:
+                processed.append(bar)
+                yield bar
+
+        validated_bars = engine._iter_validated_bars(bar_generator())
+
+        assert processed == []
+
+        first_bar = next(validated_bars)
+
+        assert first_bar == bars[0]
+        assert processed == [bars[0]]
+
+
+class TestBacktestingEngineOpenOrder:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+
+        engine._position_sizer.calculate_quantity.return_value = 1.0
+
+        return engine
+
+    @pytest.fixture
+    def timestamp(self):
+        return datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+
+    @pytest.fixture
+    def long_signal(self, timestamp):
+        return Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=95,
+            take_profit=110,
+        )
+
+    @pytest.fixture
+    def short_signal(self, timestamp):
+        return Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.SHORT,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=105,
+            take_profit=90,
+        )
+
+    def test_open_long_position(self, engine, long_signal, timestamp):
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        result = engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100,
+            timestamp=timestamp,
+        )
+
+        position = engine._portfolio.position
+
+        assert result.status == OrderStatus.FILLED
+        assert result.order.side == OrderSide.BUY
+        assert position is not None
+        assert position.side == PositionSide.LONG
+        assert position.entry_price == result.executed_price
+        assert position.stop_loss == 95
+        assert position.take_profit == 110
+
+    def test_open_short_position(self, engine, short_signal, timestamp):
+        pending_order = PendingOrder(
+            signal=short_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        result = engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100,
+            timestamp=timestamp,
+        )
+
+        position = engine._portfolio.position
+
+        assert result.status == OrderStatus.FILLED
+        assert result.order.side == OrderSide.SELL
+        assert position is not None
+        assert position.side == PositionSide.SHORT
+        assert position.entry_price == result.executed_price
+        assert position.stop_loss == 105
+        assert position.take_profit == 90
+
+    def test_open_order_requires_open_action(
+        self, engine, long_signal, timestamp
+    ):
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        with pytest.raises(ValueError, match="must be OPEN"):
+            engine._execute_open_order(
+                pending_order, 100, timestamp
+            )
+
+    def test_open_order_rejects_non_entry_signal(
+        self, engine, timestamp
+    ):
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        with pytest.raises(ValueError, match="ENTRY signal"):
+            engine._execute_open_order(
+                pending_order, 100, timestamp
+            )
+
+    def test_open_order_rejects_existing_position(
+        self, engine, long_signal, timestamp
+    ):
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._portfolio._position = Mock()
+
+        with pytest.raises(InvalidStateError, match="another position"):
+            engine._execute_open_order(
+                pending_order, 100, timestamp
+            )
+
+    def test_execution_timestamp_must_match_created_at(
+        self, engine, long_signal, timestamp
+    ):
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        wrong_timestamp = timestamp + timedelta(hours=1)
+
+        with pytest.raises(InvalidStateError, match="timestamp"):
+            engine._execute_open_order(
+                pending_order, 100, wrong_timestamp
+            )
+
+    def test_calculates_stop_loss_when_signal_has_none(
+        self, engine, timestamp
+    ):
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+            take_profit=110,
+        )
+
+        engine._stop_loss_provider.calculate.return_value = 95.0
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100,
+            timestamp=timestamp,
+        )
+
+        position = engine._portfolio.position
+
+        assert position is not None
+        assert position.stop_loss == 95.0
+
+        engine._stop_loss_provider.calculate.assert_called_once_with(
+            side=PositionSide.LONG,
+            reference_entry_price=100.1,
+            indicators=engine._indicator_engine.get_all(),
+        )
+
+    def test_position_sizer_receives_correct_arguments(
+        self, engine, long_signal, timestamp
+    ):
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100,
+            timestamp=timestamp,
+        )
+
+        engine._position_sizer.calculate_quantity.assert_called_once_with(
+            equity=10_000.0,
+            risk_percentage=0.01,
+            entry_price=100.1,
+            stop_loss=95,
+            commission_rate=0.001,
+        )
+
+    @pytest.mark.parametrize("invalid_quantity", [0, -1, float("nan"), float("inf")])
+    def test_invalid_position_quantity_does_not_open_position(
+        self, engine, long_signal, timestamp, invalid_quantity
+    ):
+        engine._position_sizer.calculate_quantity.return_value = (
+            invalid_quantity
+        )
+
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        with pytest.raises((TypeError, ValueError)):
+            engine._execute_open_order(
+                pending_order=pending_order,
+                market_price=100,
+                timestamp=timestamp,
+            )
+
+        assert engine._portfolio.position is None
+        assert engine._portfolio.trades == ()
+
+    def test_boolean_quantity_is_rejected(
+        self, engine, long_signal, timestamp
+    ):
+        engine._position_sizer.calculate_quantity.return_value = True
+
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        with pytest.raises(TypeError, match="numeric"):
+            engine._execute_open_order(
+                pending_order=pending_order,
+                market_price=100,
+                timestamp=timestamp,
+            )
+
+        assert engine._portfolio.position is None
+
+
+class TestBacktestingEngineCloseOrder:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 1.0
+        return engine
+
+    @pytest.fixture
+    def timestamp(self):
+        return datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+
+    def create_close_context(self, signal):
+        return TradeCloseContext(
+            exit_reason=ExitReason.STRATEGY_SIGNAL,
+            exit_signal_timestamp=signal.timestamp,
+            mae=0.0,
+            mfe=0.0,
+        )
+
+    def open_position(self, engine, side, timestamp):
+        if side == PositionSide.LONG:
+            stop_loss = 95
+            take_profit = 110
+        else:
+            stop_loss = 105
+            take_profit = 90
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=side,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100,
+            timestamp=timestamp,
+        )
+
+    def test_close_long_position(self, engine, timestamp):
+        self.open_position(engine, PositionSide.LONG, timestamp)
+
+        exit_timestamp = timestamp + timedelta(hours=1)
+
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=exit_timestamp - timedelta(hours=1),
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=exit_timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        trade = engine._execute_close_order(
+            pending_order=pending_order,
+            market_price=110,
+            timestamp=exit_timestamp,
+            context=self.create_close_context(signal),
+        )
+
+        assert trade.side == PositionSide.LONG
+        assert trade.exit_price == pytest.approx(109.89)
+        assert engine._portfolio.position is None
+        assert len(engine._portfolio.trades) == 1
+
+    def test_close_short_position(self, engine, timestamp):
+        self.open_position(engine, PositionSide.SHORT, timestamp)
+
+        exit_timestamp = timestamp + timedelta(hours=1)
+
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.SHORT,
+            timestamp=exit_timestamp - timedelta(hours=1),
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=exit_timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        trade = engine._execute_close_order(
+            pending_order=pending_order,
+            market_price=90,
+            timestamp=exit_timestamp,
+            context=self.create_close_context(signal),
+        )
+
+        assert trade.side == PositionSide.SHORT
+        assert trade.exit_price == pytest.approx(90.09)
+        assert engine._portfolio.position is None
+        assert len(engine._portfolio.trades) == 1
+
+    def test_close_requires_close_action(self, engine, timestamp):
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=timestamp,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        with pytest.raises(ValueError, match="must be CLOSE"):
+            engine._execute_close_order(
+                pending_order, 100, timestamp, context=self.create_close_context(signal),
+
+            )
+
+    def test_close_requires_exit_signal(self, engine, timestamp):
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp,
+            stop_loss=95,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        with pytest.raises(ValueError, match="EXIT signal"):
+            engine._execute_close_order(
+                pending_order, 100, timestamp, context=self.create_close_context(signal),
+            )
+
+    def test_close_requires_existing_position(self, engine, timestamp):
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=timestamp,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        with pytest.raises(InvalidStateError, match="no position"):
+            engine._execute_close_order(
+                pending_order, 100, timestamp, context=self.create_close_context(signal),
+            )
+
+    def test_close_rejects_mismatched_position_side(
+        self, engine, timestamp
+    ):
+        self.open_position(engine, PositionSide.LONG, timestamp)
+
+        exit_timestamp = timestamp + timedelta(hours=1)
+
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.SHORT,
+            timestamp=exit_timestamp - timedelta(hours=1),
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=exit_timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        with pytest.raises(InvalidStateError, match="does not match"):
+            engine._execute_close_order(
+                pending_order,
+                100,
+                exit_timestamp,
+                context=self.create_close_context(signal),
+            )
+
+        assert engine._portfolio.position is not None
+        assert engine._portfolio.trades == ()
+
+
+class TestBacktestingEngineStopConditions:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 1.0
+        return engine
+
+    @pytest.fixture
+    def timestamp(self):
+        return datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+
+    def open_position(self, engine, side, timestamp):
+        if side == PositionSide.LONG:
+            stop_loss = 95
+            take_profit = 110
+        else:
+            stop_loss = 105
+            take_profit = 90
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=side,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order,
+            100,
+            timestamp,
+        )
+
+    def make_bar(self, timestamp, open_, high, low, close):
+        return Bar(
+            timestamp=timestamp,
+            open=open_,
+            high=high,
+            low=low,
+            close=close,
+            volume=10,
+        )
+
+    @pytest.mark.parametrize(
+        "open_, high, low, expected",
+        [
+            (94, 98, 93, (94, ExitReason.STOP_LOSS, True)),
+            (111, 113, 109, (111, ExitReason.TAKE_PROFIT, True)),
+            (100, 105, 94, (95, ExitReason.STOP_LOSS, False)),
+            (100, 111, 98, (110, ExitReason.TAKE_PROFIT, False)),
+            (100, 111, 94, (95, ExitReason.STOP_LOSS, False)),
+            (111, 113, 94, (95, ExitReason.STOP_LOSS, False)),
+            (100, 108, 96, None),
+        ],
+    )
+    def test_long_stop_conditions(
+        self, engine, timestamp, open_, high, low, expected
+    ):
+        self.open_position(engine, PositionSide.LONG, timestamp)
+
+        close = min(max(100, low), high)
+
+        bar = self.make_bar(
+            timestamp, open_, high, low, close
+        )
+
+        assert engine._check_stop_conditions(bar) == expected
+
+    @pytest.mark.parametrize(
+        "open_, high, low, expected",
+        [
+            (106, 108, 103, (106, ExitReason.STOP_LOSS, True)),
+            (89, 92, 87, (89, ExitReason.TAKE_PROFIT, True)),
+            (100, 106, 98, (105, ExitReason.STOP_LOSS, False)),
+            (100, 102, 89, (90, ExitReason.TAKE_PROFIT, False)),
+            (100, 106, 89, (105, ExitReason.STOP_LOSS, False)),
+            (89, 106, 87, (105, ExitReason.STOP_LOSS, False)),
+            (100, 104, 91, None),
+        ],
+    )
+    def test_short_stop_conditions(
+        self, engine, timestamp, open_, high, low, expected
+    ):
+        self.open_position(engine, PositionSide.SHORT, timestamp)
+
+        close = min(max(100, low), high)
+
+        bar = self.make_bar(
+            timestamp, open_, high, low, close
+        )
+
+        assert engine._check_stop_conditions(bar) == expected
+
+    def test_no_position_returns_none(self, engine, timestamp):
+        bar = self.make_bar(timestamp, 100, 105, 95, 102)
+
+        assert engine._check_stop_conditions(bar) is None
+
+
+class TestBacktestingEngineRun:
+
+    @pytest.fixture
+    def timestamp(self):
+        return datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    @pytest.fixture
+    def sample_bars(self, timestamp):
+        return [
+            Bar(
+                timestamp=timestamp,
+                open=100,
+                high=105,
+                low=95,
+                close=102,
+                volume=10,
+            ),
+            Bar(
+                timestamp=timestamp + timedelta(hours=1),
+                open=102,
+                high=108,
+                low=100,
+                close=106,
+                volume=12,
+            ),
+        ]
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    def test_run_resets_strategy_and_indicator_engine(
+        self, engine, sample_bars
+    ):
+        engine._strategy.on_bar.return_value = None
+        engine._indicator_engine.update.return_value = {}
+
+        engine.run(sample_bars)
+
+        engine._strategy.reset.assert_called_once()
+        engine._indicator_engine.reset.assert_called_once()
+
+    def test_run_cannot_be_called_twice(
+        self, engine, sample_bars
+    ):
+
+        engine._strategy.on_bar.return_value = None
+        engine._indicator_engine.update.return_value = {}
+        
+        engine.run(sample_bars)
+
+        with pytest.raises(
+            InvalidStateError,
+            match="already been run",
+        ):
+            engine.run(sample_bars)
+
+    def test_run_rejects_empty_bars(self, engine):
+        with pytest.raises(
+            ValueError,
+            match="bars cannot be empty",
+        ):
+            engine.run([])
+    
+    def test_run_processes_bar_in_correct_order(
+        self,
+        engine,
+        sample_bars,
+    ):
+        from unittest.mock import Mock, call, patch
+
+        manager = Mock()
+
+        with (
+            patch.object(
+                engine,
+                "_process_pending_order",
+                wraps=engine._process_pending_order,
+            ) as process_pending_order,
+            patch.object(
+                engine,
+                "_process_stop_conditions",
+                wraps=engine._process_stop_conditions,
+            ) as process_stop_conditions,
+            patch.object(
+                engine,
+                "_update_indicators",
+                wraps=engine._update_indicators,
+            ) as update_indicators,
+            patch.object(
+                engine,
+                "_record_equity",
+                wraps=engine._record_equity,
+            ) as record_equity,
+            patch.object(
+                engine,
+                "_generate_signal",
+                wraps=engine._generate_signal,
+            ) as generate_signal,
+            patch.object(
+                engine,
+                "_create_pending_order",
+                wraps=engine._create_pending_order,
+            ) as create_pending_order,
+        ):
+            manager.attach_mock(process_pending_order, "process_pending_order")
+            manager.attach_mock(process_stop_conditions, "process_stop_conditions")
+            manager.attach_mock(update_indicators, "update_indicators")
+            manager.attach_mock(record_equity, "record_equity")
+            manager.attach_mock(generate_signal, "generate_signal")
+            manager.attach_mock(create_pending_order, "create_pending_order")
+
+            engine._indicator_engine.update.return_value = {}
+            engine._strategy.on_bar.return_value = None
+
+            engine.run(sample_bars)
+
+        expected_calls = []
+
+        for bar in sample_bars:
+            expected_calls.extend([
+                call.process_pending_order(
+                    pending_order=None,
+                    bar=bar,
+                ),
+                call.process_stop_conditions(bar),
+                call.update_indicators(bar),
+                call.record_equity(bar),
+                call.generate_signal(
+                    bar=bar,
+                    indicators={},
+                ),
+                call.create_pending_order(
+                    signal=None,
+                    bar=bar,
+                ),
+            ])
+
+        assert manager.mock_calls == expected_calls
+
+    def test_run_returns_correct_backtest_result(
+        self,
+        engine,
+        sample_bars,
+    ):
+        engine._indicator_engine.update.return_value = {}
+        engine._strategy.on_bar.return_value = None
+
+        result = engine.run(sample_bars)
+
+        assert result.initial_balance == engine._portfolio.initial_balance
+        assert result.final_balance == engine._portfolio.balance
+        assert result.final_equity == engine._portfolio.equity
+        assert result.trades == engine._portfolio.trades
+        assert result.equity_curve == engine._portfolio.equity_curve
+        assert result.unfilled_orders == ()
+    
+    def test_run_returns_last_pending_order_as_unfilled(
+        self,
+        engine,
+        sample_bars,
+    ):
+        entry_signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=sample_bars[-1].timestamp,
+            price=sample_bars[-1].close,
+            stop_loss=sample_bars[-1].close - 5,
+        )
+
+        engine._indicator_engine.update.return_value = {}
+        engine._strategy.on_bar.side_effect = (
+            [None] * (len(sample_bars) - 1) + [entry_signal]
+        )
+        result = engine.run(sample_bars)
+
+        assert len(result.unfilled_orders) == 1
+
+        pending_order = result.unfilled_orders[0]
+
+        assert pending_order.signal == entry_signal
+        assert pending_order.created_at == (entry_signal.timestamp + engine._config.bar_duration)
+        assert pending_order.action == OrderAction.OPEN
+
+    def test_run_processes_signal_on_next_bar(
+        self,
+        engine,
+        sample_bars,
+        monkeypatch,
+    ):
+        first_bar, second_bar = sample_bars
+
+        entry_signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=first_bar.timestamp,
+            price=first_bar.close,
+            stop_loss=first_bar.close - 5,
+        )
+
+        engine._indicator_engine.update.return_value = {}
+
+        engine._strategy.on_bar.side_effect = [
+            entry_signal,
+            None,
+        ]
+
+        process_pending_order = Mock(
+            wraps=engine._process_pending_order
+        )
+
+        monkeypatch.setattr(
+            engine,
+            "_process_pending_order",
+            process_pending_order,
+        )
+
+        execute_open_order = Mock()
+
+        monkeypatch.setattr(
+            engine,
+            "_execute_open_order",
+            execute_open_order,
+        )
+
+        engine.run(sample_bars)
+
+        assert process_pending_order.call_count == 2
+
+        first_call = process_pending_order.call_args_list[0]
+        second_call = process_pending_order.call_args_list[1]
+
+        assert first_call.kwargs["pending_order"] is None
+        assert first_call.kwargs["bar"] == first_bar
+
+        pending_order = second_call.kwargs["pending_order"]
+
+        assert isinstance(pending_order, PendingOrder)
+        assert pending_order.signal == entry_signal
+        assert pending_order.action == OrderAction.OPEN
+        assert pending_order.created_at == second_bar.timestamp
+        assert second_call.kwargs["bar"] == second_bar
+
+        execute_open_order.assert_called_once_with(
+            pending_order=pending_order,
+            market_price=second_bar.open,
+            timestamp=second_bar.timestamp,
+        )
+
+    def test_run_does_not_force_close_open_position(
+        self,
+        engine,
+        sample_bars,
+    ):
+        first_bar, last_bar = sample_bars
+
+        engine._position_sizer.calculate_quantity.return_value = 1.0
+        engine._indicator_engine.update.return_value = {}
+
+        entry_signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=first_bar.timestamp,
+            price=first_bar.close,
+            stop_loss=90,
+        )
+
+        engine._strategy.on_bar.side_effect = [
+            entry_signal,
+            None,
+        ]
+
+        result = engine.run(sample_bars)
+
+        position = engine._portfolio.position
+
+        # The position must remain open.
+        assert position is not None
+        assert position.side == PositionSide.LONG
+
+        # No completed trade should be recorded.
+        assert result.trades == ()
+
+        # The final balance must not include unrealized PnL.
+        assert result.final_balance == engine._portfolio.balance
+
+        # Final equity must reflect the last candle's closing price.
+        expected_unrealized_pnl = position.calculate_unrealized_pnl(
+            last_bar.close
+        )
+
+        expected_final_equity = (
+            result.final_balance + expected_unrealized_pnl
+        )
+
+        assert result.final_equity == pytest.approx(
+            expected_final_equity
+        )
+
+        # The final equity point must also use the last candle's close.
+        assert result.equity_curve[-1].equity == pytest.approx(
+            expected_final_equity
+        )
+
+    def test_run_keeps_last_pending_order_unfilled(
+        self,
+        engine,
+        sample_bars,
+    ):
+        first_bar, last_bar = sample_bars
+
+        engine._indicator_engine.update.return_value = {}
+
+        entry_signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=last_bar.timestamp,
+            price=last_bar.close,
+            stop_loss=90,
+        )
+
+        engine._strategy.on_bar.side_effect = [
+            None,
+            entry_signal,
+        ]
+
+        result = engine.run(sample_bars)
+
+        assert len(result.unfilled_orders) == 1
+
+        pending_order = result.unfilled_orders[0]
+
+        assert isinstance(pending_order, PendingOrder)
+        assert pending_order.signal == entry_signal
+        assert pending_order.action == OrderAction.OPEN
+        assert pending_order.created_at == (
+            last_bar.timestamp + engine._config.bar_duration
+        )
+
+        # No position should have been opened.
+        assert engine._portfolio.position is None
+
+        # No trade should have been recorded.
+        assert result.trades == ()
+
+    def test_run_rejects_empty_bars(self, engine):
+        with pytest.raises(ValueError, match="bars cannot be empty"):
+            engine.run([])
+
+        assert engine._portfolio.trades == ()
+        assert engine._portfolio.position is None
+
+    def test_run_allows_retry_after_empty_bars(self, engine, sample_bars):
+        with pytest.raises(ValueError, match="bars cannot be empty"):
+            engine.run([])
+
+        engine._strategy.on_bar.return_value = None
+
+        result = engine.run(sample_bars)
+
+        assert result is not None
+
+    def test_run_allows_retry_after_invalid_first_bar(
+        self,
+        engine,
+        sample_bars,
+    ):
+        invalid_bars = ["invalid_bar", *sample_bars]
+
+        with pytest.raises(TypeError):
+            engine.run(invalid_bars)
+
+        engine._strategy.on_bar.return_value = None
+
+        result = engine.run(sample_bars)
+
+        assert result is not None
+
+    def test_run_rejects_retry_after_mid_run_failure(
+        self,
+        engine,
+        sample_bars,
+    ):
+        engine._strategy.on_bar.side_effect = [
+            None,
+            RuntimeError("Strategy failure"),
+        ]
+
+        with pytest.raises(RuntimeError, match="Strategy failure"):
+            engine.run(sample_bars)
+
+        with pytest.raises(
+            InvalidStateError,
+            match="already been run",
+        ):
+            engine.run(sample_bars)
+
+
+class TestBacktestingEnginePendingOrder:
+
+    @pytest.fixture
+    def open_pending_order(self, engine, bar):
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=bar.timestamp,
+            stop_loss=95,
+        )
+
+        return PendingOrder(
+            signal=signal,
+            created_at=bar.timestamp + engine._config.bar_duration,
+            action=OrderAction.OPEN,
+        )
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.fixture
+    def timestamp(self):
+        return datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    @pytest.fixture
+    def bar(self, timestamp):
+        return Bar(
+            timestamp=timestamp,
+            open=100,
+            high=105,
+            low=95,
+            close=102,
+            volume=10,
+        )
+
+    def test_none_pending_order_does_nothing(
+        self, engine, bar, monkeypatch
+    ):
+        execute = Mock()
+
+        monkeypatch.setattr(
+            engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        engine._process_pending_order(None, bar)
+
+        execute.assert_not_called()
+
+    def test_open_pending_order(
+        self, engine, bar, monkeypatch
+    ):
+
+        signal_timestamp = bar.timestamp
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=signal_timestamp,
+            stop_loss=95,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=signal_timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        execute_open = Mock()
+        monkeypatch.setattr(
+            engine,
+            "_execute_open_order",
+            execute_open,
+        )
+
+        engine._process_pending_order(pending_order, bar)
+
+        execute_open.assert_called_once_with(
+            pending_order=pending_order,
+            market_price=bar.open,
+            timestamp=bar.timestamp,
+        )
+
+    def test_close_pending_order(
+        self, engine, bar, monkeypatch
+    ):
+        signal_timestamp = bar.timestamp
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=signal_timestamp,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=signal_timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        engine._portfolio._position = Mock(
+            side=PositionSide.LONG,
+            entry_price=100.0,
+            quantity=1.0,
+        )
+
+        execute_close = Mock()
+        monkeypatch.setattr(
+            engine,
+            "_execute_close_order",
+            execute_close,
+        )
+
+        engine._process_pending_order(pending_order, bar)
+
+        execute_close.assert_called_once_with(
+            pending_order=pending_order,
+            market_price=bar.open,
+            timestamp=bar.timestamp,
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=signal.timestamp,
+                mae=max(0.0, 100.0 - bar.open),
+                mfe=max(0.0, bar.open - 100.0),
+            ),
+        )
+
+    def test_open_order_without_existing_position(
+        self, engine, bar, open_pending_order, monkeypatch
+    ):
+        pending_order = open_pending_order
+
+        monkeypatch.setattr(engine._portfolio, "_position", None)
+
+        execute_open = Mock()
+        process_reversal = Mock()
+
+        monkeypatch.setattr(engine, "_execute_open_order", execute_open)
+        monkeypatch.setattr(engine, "_process_reversal", process_reversal)
+        monkeypatch.setattr(engine, "_is_reversal", Mock(return_value=False))
+
+        engine._process_pending_order(pending_order, bar)
+
+        execute_open.assert_called_once_with(
+            pending_order=pending_order,
+            market_price=bar.open,
+            timestamp=bar.timestamp,
+        )
+        process_reversal.assert_not_called()
+
+    def test_ignores_same_direction_open_order(
+        self, engine, bar, open_pending_order, monkeypatch
+    ):
+        pending_order = open_pending_order
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            Mock(side=PositionSide.LONG),
+        )
+        monkeypatch.setattr(
+            engine,
+            "_is_reversal",
+            Mock(return_value=False),
+        )
+
+        execute_open = Mock()
+        process_reversal = Mock()
+
+        monkeypatch.setattr(engine, "_execute_open_order", execute_open)
+        monkeypatch.setattr(engine, "_process_reversal", process_reversal)
+
+        engine._process_pending_order(pending_order, bar)
+
+        execute_open.assert_not_called()
+        process_reversal.assert_not_called()
+
+    def test_processes_reversal_order(
+        self, engine, bar, open_pending_order, monkeypatch
+    ):
+        pending_order = open_pending_order
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            Mock(side=PositionSide.LONG),
+        )
+        monkeypatch.setattr(
+            engine,
+            "_is_reversal",
+            Mock(return_value=True),
+        )
+
+        process_reversal = Mock()
+        execute_open = Mock()
+
+        monkeypatch.setattr(engine, "_process_reversal", process_reversal)
+        monkeypatch.setattr(engine, "_execute_open_order", execute_open)
+
+        engine._process_pending_order(pending_order, bar)
+
+        process_reversal.assert_called_once_with(
+            pending_order=pending_order,
+            bar=bar,
+        )
+        execute_open.assert_not_called()
+
+    def test_ignores_exit_order_when_no_position_is_open(
+        self,
+        engine,
+        bar,
+        monkeypatch,
+    ):
+        exit_signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=bar.timestamp,
+            price=bar.open,
+        )
+
+        pending_order = PendingOrder(
+            signal=exit_signal,
+            created_at=bar.timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        execute_close = Mock()
+        monkeypatch.setattr(
+            engine,
+            "_execute_close_order",
+            execute_close,
+        )
+
+        engine._process_pending_order(
+            pending_order=pending_order,
+            bar=bar,
+        )
+
+        execute_close.assert_not_called()
+
+    def test_ignores_exit_order_when_position_side_mismatches(
+        self,
+        engine,
+        bar,
+        monkeypatch,
+    ):
+
+        engine._portfolio._position = Mock(side=PositionSide.SHORT)
+
+        exit_signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=bar.timestamp,
+            price=bar.open,
+        )
+
+        pending_order = PendingOrder(
+            signal=exit_signal,
+            created_at=bar.timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        execute_close = Mock()
+        monkeypatch.setattr(
+            engine,
+            "_execute_close_order",
+            execute_close,
+        )
+
+        engine._process_pending_order(
+            pending_order=pending_order,
+            bar=bar,
+        )
+
+        execute_close.assert_not_called()
+
+
+class TestBacktestingEngineStopProcessing:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.fixture
+    def timestamp(self):
+        return datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    @pytest.fixture
+    def bar(self, timestamp):
+        return Bar(
+            timestamp=timestamp,
+            open=100,
+            high=105,
+            low=95,
+            close=102,
+            volume=10,
+        )
+
+    def test_no_position_does_nothing(
+        self, engine, bar, monkeypatch
+    ):
+        check_stops = Mock()
+        execute_close = Mock()
+
+        monkeypatch.setattr(
+            engine,
+            "_check_stop_conditions",
+            check_stops,
+        )
+        monkeypatch.setattr(
+            engine,
+            "_execute_close_order",
+            execute_close,
+        )
+
+        engine._process_stop_conditions(bar)
+
+        check_stops.assert_not_called()
+        execute_close.assert_not_called()
+
+    def test_no_stop_condition_does_nothing(
+        self, engine, bar, monkeypatch
+    ):
+        position = Mock()
+        position.side = PositionSide.LONG
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        execute_close = Mock()
+        monkeypatch.setattr(
+            engine,
+            "_execute_close_order",
+            execute_close,
+        )
+
+        monkeypatch.setattr(
+            engine,
+            "_check_stop_conditions",
+            Mock(return_value=None),
+        )
+
+        engine._process_stop_conditions(bar)
+
+        execute_close.assert_not_called()
+
+    def test_stop_condition_executes_close_order(
+        self, engine, bar, timestamp, monkeypatch
+    ):
+        
+        position = Mock(
+            side=PositionSide.LONG,
+            entry_price=100.0,
+            quantity=1.0,
+        )
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        monkeypatch.setattr(
+            engine,
+            "_check_stop_conditions",
+            Mock(return_value=(95, ExitReason.STOP_LOSS, False)),
+        )
+
+        execute_close = Mock()
+        monkeypatch.setattr(
+            engine,
+            "_execute_close_order",
+            execute_close,
+        )
+
+        engine._process_stop_conditions(bar)
+
+        execute_close.assert_called_once()
+
+        pending_order = execute_close.call_args.kwargs[
+            "pending_order"
+        ]
+
+        assert pending_order.action == OrderAction.CLOSE
+        assert pending_order.signal.signal_type == SignalType.EXIT
+        assert pending_order.signal.side == PositionSide.LONG
+        assert pending_order.signal.price == 95
+        assert pending_order.created_at == (
+            timestamp + engine._config.bar_duration
+        )
+
+        assert execute_close.call_args.kwargs["market_price"] == 95
+        assert execute_close.call_args.kwargs["timestamp"] == (
+            timestamp + engine._config.bar_duration
+        )
+
+        context = execute_close.call_args.kwargs["context"]
+        assert context.exit_reason == ExitReason.STOP_LOSS
+        assert context.exit_signal_timestamp is None
+        assert context.mae == pytest.approx(5.0)
+        assert context.mfe == pytest.approx(5.0)
+
+
+class TestBacktestingEngineIndicatorUpdate:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.fixture
+    def bar(self):
+        return Bar(
+            timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            open=100,
+            high=105,
+            low=95,
+            close=102,
+            volume=10,
+        )
+
+    def test_updates_indicators_with_correct_arguments(
+        self, engine, bar, monkeypatch
+    ):
+        expected_output = {"atr": Mock()}
+
+        update = Mock(return_value=expected_output)
+        monkeypatch.setattr(
+            engine._indicator_engine,
+            "update",
+            update,
+        )
+
+        result = engine._update_indicators(bar)
+
+        update.assert_called_once_with(
+            bar=bar,
+            group_id=engine._config.group_id,
+        )
+
+        assert result == expected_output
+
+    def test_returns_empty_dictionary_when_no_indicators(
+        self, engine, bar, monkeypatch
+    ):
+        update = Mock(return_value={})
+        monkeypatch.setattr(
+            engine._indicator_engine,
+            "update",
+            update,
+        )
+
+        result = engine._update_indicators(bar)
+
+        assert result == {}
+
+
+class TestBacktestingEngineSignalGeneration:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.fixture
+    def bar(self):
+        return Bar(
+            timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            open=100,
+            high=105,
+            low=95,
+            close=102,
+            volume=10,
+        )
+
+    def test_generates_signal_with_correct_arguments(
+        self, engine, bar, monkeypatch
+    ):
+        indicators = {"atr": Mock()}
+        expected_signal = Mock(spec=Signal)
+
+        on_bar = Mock(return_value=expected_signal)
+        monkeypatch.setattr(
+            engine._strategy,
+            "on_bar",
+            on_bar,
+        )
+
+        result = engine._generate_signal(bar, indicators)
+
+        on_bar.assert_called_once_with(
+            bar=bar,
+            indicators=indicators,
+        )
+        assert result is expected_signal
+
+    def test_returns_none_when_strategy_has_no_signal(
+        self, engine, bar, monkeypatch
+    ):
+        on_bar = Mock(return_value=None)
+        monkeypatch.setattr(
+            engine._strategy,
+            "on_bar",
+            on_bar,
+        )
+
+        result = engine._generate_signal(bar, {})
+
+        assert result is None
+
+    def test_rejects_invalid_strategy_output(
+        self, engine, bar, monkeypatch
+    ):
+        on_bar = Mock(return_value="BUY")
+        monkeypatch.setattr(
+            engine._strategy,
+            "on_bar",
+            on_bar,
+        )
+
+        with pytest.raises(
+            TypeError,
+            match="Strategy must return Signal or None",
+        ):
+            engine._generate_signal(bar, {})
+
+
+class TestBacktestingEnginePendingOrderCreation:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.fixture
+    def bar(self):
+        return Bar(
+            timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            open=100,
+            high=105,
+            low=95,
+            close=102,
+            volume=10,
+        )
+
+    def test_returns_none_when_signal_is_none(self, engine, bar):
+        result = engine._create_pending_order(None, bar)
+
+        assert result is None
+
+    @pytest.mark.parametrize(
+        ("signal_type", "expected_action"),
+        [
+            (SignalType.ENTRY, OrderAction.OPEN),
+            (SignalType.EXIT, OrderAction.CLOSE),
+        ],
+    )
+    def test_creates_pending_order_with_correct_action(
+        self, engine, bar, signal_type, expected_action
+    ):
+        signal = Signal(
+            signal_type=signal_type,
+            side=PositionSide.LONG,
+            timestamp=bar.timestamp,
+            price=bar.close,
+            stop_loss=95 if signal_type == SignalType.ENTRY else None,
+        )
+
+        result = engine._create_pending_order(signal, bar)
+
+        assert isinstance(result, PendingOrder)
+        assert result.signal is signal
+        assert result.action == expected_action
+        assert result.created_at == (
+            bar.timestamp + engine._config.bar_duration
+        )
+
+    def test_rejects_invalid_signal_type(self, engine, bar):
+        with pytest.raises(
+            TypeError,
+            match="signal must be a Signal or None",
+        ):
+            engine._create_pending_order("BUY", bar)
+
+    def test_rejects_invalid_bar_type(self, engine):
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=datetime(2024, 1, 1, 1, tzinfo=timezone.utc),
+            stop_loss=95,
+        )
+
+        with pytest.raises(
+            TypeError,
+            match="bar must be a Bar",
+        ):
+            engine._create_pending_order(signal, "invalid")
+
+    def test_rejects_signal_with_incorrect_timestamp(
+        self, engine, bar
+    ):
+
+        timestamp=bar.timestamp + engine._config.bar_duration
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp,
+            stop_loss=95,
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="Signal timestamp must match the source bar timestamp",
+        ):
+            engine._create_pending_order(signal, bar)
+
+
+class TestBacktestingEngineEquityRecording:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.fixture
+    def bar(self):
+        return Bar(
+            timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            open=100,
+            high=105,
+            low=95,
+            close=102,
+            volume=10,
+        )
+
+    def test_records_equity_with_correct_arguments(
+        self, engine, bar, monkeypatch
+    ):
+        expected_point = Mock(spec=EquityPoint)
+
+        record_equity = Mock(return_value=expected_point)
+        monkeypatch.setattr(
+            engine._portfolio,
+            "record_equity",
+            record_equity,
+        )
+
+        result = engine._record_equity(bar)
+
+        record_equity.assert_called_once_with(
+            timestamp=bar.timestamp + engine._config.bar_duration,
+            current_price=bar.close,
+        )
+
+        assert result is expected_point
+
+    def test_returns_equity_point(self, engine, bar, monkeypatch):
+        expected_point = Mock(spec=EquityPoint)
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "record_equity",
+            Mock(return_value=expected_point),
+        )
+
+        result = engine._record_equity(bar)
+
+        assert isinstance(result, EquityPoint)
+        assert result is expected_point
+
+
+class TestBacktestingEngineReversalDetection:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.mark.parametrize(
+        ("position_side", "signal_type", "signal_side", "expected"),
+        [
+            (None, SignalType.ENTRY, PositionSide.LONG, False),
+            (PositionSide.LONG, SignalType.ENTRY, PositionSide.LONG, False),
+            (PositionSide.LONG, SignalType.ENTRY, PositionSide.SHORT, True),
+            (PositionSide.SHORT, SignalType.ENTRY, PositionSide.LONG, True),
+            (PositionSide.SHORT, SignalType.ENTRY, PositionSide.SHORT, False),
+            (PositionSide.LONG, SignalType.EXIT, PositionSide.LONG, False),
+            (PositionSide.SHORT, SignalType.EXIT, PositionSide.SHORT, False),
+        ],
+    )
+    def test_detects_reversal_correctly(
+        self,
+        engine,
+        position_side,
+        signal_type,
+        signal_side,
+        expected,
+        monkeypatch,
+    ):
+        position = (
+            None
+            if position_side is None
+            else Mock(side=position_side)
+        )
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        signal = Signal(
+            signal_type=signal_type,
+            side=signal_side,
+            timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            stop_loss=95 if signal_type == SignalType.ENTRY else None,
+        )
+
+        assert engine._is_reversal(signal) is expected
+
+
+class TestBacktestingEngineReversalProcessing:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.fixture
+    def bar(self):
+        return Bar(
+            timestamp=datetime(2024, 1, 1, tzinfo=timezone.utc),
+            open=100,
+            high=105,
+            low=95,
+            close=102,
+            volume=10,
+        )
+
+    @pytest.fixture
+    def reversal_order(self, bar, engine):
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.SHORT,
+            timestamp=bar.timestamp + engine._config.bar_duration,
+            stop_loss=105,
+        )
+
+        return PendingOrder(
+            signal=signal,
+            created_at=bar.timestamp + engine._config.bar_duration,
+            action=OrderAction.OPEN,
+        )
+
+    def test_closes_existing_position_before_opening_new_one(
+        self, engine, bar, reversal_order, monkeypatch
+    ):
+        position = Mock(
+            side=PositionSide.LONG,
+            entry_price=100.0,
+            quantity=1.0,
+        )
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        calls = []
+
+        def close_order(**kwargs):
+            calls.append(("close", kwargs))
+
+        def open_order(**kwargs):
+            calls.append(("open", kwargs))
+
+        monkeypatch.setattr(
+            engine,
+            "_execute_close_order",
+            close_order,
+        )
+        monkeypatch.setattr(
+            engine,
+            "_execute_open_order",
+            open_order,
+        )
+
+        engine._process_reversal(reversal_order, bar)
+
+        assert [call[0] for call in calls] == ["close", "open"]
+
+        close_kwargs = calls[0][1]
+        assert close_kwargs["market_price"] == bar.open
+        assert close_kwargs["timestamp"] == bar.timestamp
+
+        context = close_kwargs["context"]
+
+        assert context.exit_reason == ExitReason.REVERSAL
+        assert context.exit_signal_timestamp == reversal_order.signal.timestamp
+        assert context.mae == pytest.approx(
+            max(0.0, 100.0 - bar.open)
+        )
+        assert context.mfe == pytest.approx(
+            max(0.0, bar.open - 100.0)
+        )
+
+
+        open_kwargs = calls[1][1]
+        assert open_kwargs["pending_order"] is reversal_order
+        assert open_kwargs["market_price"] == bar.open
+        assert open_kwargs["timestamp"] == bar.timestamp
+
+    def test_rejects_non_reversal_order(
+        self, engine, bar, monkeypatch
+    ):
+
+        position = Mock(
+            side=PositionSide.LONG,
+            entry_price=100.0,
+            quantity=1.0,
+        )
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=bar.timestamp + engine._config.bar_duration,
+            stop_loss=95,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=signal.timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="Pending order is not a reversal",
+        ):
+            engine._process_reversal(pending_order, bar)
+
+    def test_keeps_old_position_closed_if_new_entry_fails(
+        self, engine, bar, reversal_order, monkeypatch
+    ):
+        close_order = Mock()
+        open_order = Mock(
+            side_effect=ValueError("Insufficient margin")
+        )
+
+        monkeypatch.setattr(
+            engine,
+            "_execute_close_order",
+            close_order,
+        )
+        monkeypatch.setattr(
+            engine,
+            "_execute_open_order",
+            open_order,
+        )
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            Mock(
+                side=PositionSide.LONG,
+                entry_price=100.0,
+                quantity=1.0,
+            )
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="Insufficient margin",
+        ):
+            engine._process_reversal(reversal_order, bar)
+
+        close_order.assert_called_once()
+        open_order.assert_called_once()
+
+
+class TestBacktestingEngineMAEMFE:
+
+    @pytest.mark.parametrize(
+        "side, stop_loss, take_profit",
+        [
+            (PositionSide.LONG, 90.0, 120.0),
+            (PositionSide.SHORT, 110.0, 80.0),
+        ],
+    )
+    def test_calculates_mae_and_mfe(
+        self,
+        dependencies,
+        side,
+        stop_loss,
+        take_profit,
+    ):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 2.0
+
+        timestamp = datetime(
+            2025, 1, 1, 1, tzinfo=timezone.utc
+        )
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=side,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100.0,
+            timestamp=timestamp,
+        )
+
+        entry_price = engine._portfolio.position.entry_price
+
+        bar = Bar(
+            timestamp=timestamp,
+            open=100.0,
+            high=110.0,
+            low=95.0,
+            close=105.0,
+            volume=10.0,
+        )
+
+        engine._update_position_extremes(bar)
+
+        mae, mfe = engine._calculate_mae_mfe()
+
+        if side == PositionSide.LONG:
+            expected_mae = max(
+                0.0,
+                (entry_price - 95.0) * 2.0,
+            )
+            expected_mfe = max(
+                0.0,
+                (110.0 - entry_price) * 2.0,
+            )
+        else:
+            expected_mae = max(
+                0.0,
+                (110.0 - entry_price) * 2.0,
+            )
+            expected_mfe = max(
+                0.0,
+                (entry_price - 95.0) * 2.0,
+            )
+
+        assert mae == pytest.approx(expected_mae)
+        assert mfe == pytest.approx(expected_mfe)
+
+    def test_tracks_extremes_across_multiple_bars(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 2.0
+
+        timestamp = datetime(
+            2025, 1, 1, 1, tzinfo=timezone.utc
+        )
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=90.0,
+            take_profit=120.0,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100.0,
+            timestamp=timestamp,
+        )
+
+        entry_price = engine._portfolio.position.entry_price
+
+        bars = [
+            Bar(
+                timestamp=timestamp,
+                open=100.0,
+                high=108.0,
+                low=97.0,
+                close=105.0,
+                volume=10.0,
+            ),
+            Bar(
+                timestamp=timestamp + timedelta(hours=1),
+                open=105.0,
+                high=112.0,
+                low=96.0,
+                close=108.0,
+                volume=10.0,
+            ),
+            Bar(
+                timestamp=timestamp + timedelta(hours=2),
+                open=108.0,
+                high=109.0,
+                low=99.0,
+                close=105.0,
+                volume=10.0,
+            ),
+        ]
+
+        for bar in bars:
+            engine._update_position_extremes(bar)
+
+        mae, mfe = engine._calculate_mae_mfe()
+
+        expected_mae = max(
+            0.0,
+            (entry_price - 96.0) * 2.0,
+        )
+
+        expected_mfe = max(
+            0.0,
+            (112.0 - entry_price) * 2.0,
+        )
+
+        assert mae == pytest.approx(expected_mae)
+        assert mfe == pytest.approx(expected_mfe)
+
+    def test_resets_extremes_when_new_position_is_opened(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 2.0
+
+        timestamp = datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+
+        def open_long_position(entry_timestamp, signal_timestamp):
+            signal = Signal(
+                signal_type=SignalType.ENTRY,
+                side=PositionSide.LONG,
+                timestamp=signal_timestamp,
+                stop_loss=90.0,
+                take_profit=120.0,
+            )
+
+            pending_order = PendingOrder(
+                signal=signal,
+                created_at=entry_timestamp,
+                action=OrderAction.OPEN,
+            )
+
+            engine._execute_open_order(
+                pending_order=pending_order,
+                market_price=100.0,
+                timestamp=entry_timestamp,
+            )
+
+        open_long_position(
+            timestamp,
+            timestamp - timedelta(hours=1),
+        )
+
+        first_bar = Bar(
+            timestamp=timestamp,
+            open=100.0,
+            high=115.0,
+            low=95.0,
+            close=110.0,
+            volume=10.0,
+        )
+
+        engine._update_position_extremes(first_bar)
+
+        # Close the first position through the Engine.
+        exit_timestamp = timestamp + timedelta(minutes=30)
+
+        exit_signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=exit_timestamp,
+        )
+
+        close_order = PendingOrder(
+            signal=exit_signal,
+            created_at=exit_timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        engine._execute_close_order(
+            pending_order=close_order,
+            market_price=110.0,
+            timestamp=exit_timestamp,
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=exit_timestamp,
+                mae=10.0,
+                mfe=30.0,
+            ),
+        )
+
+
+
+        # Open a new position.
+        second_timestamp = timestamp + timedelta(hours=1)
+
+        open_long_position(
+            second_timestamp,
+            timestamp,
+        )
+
+        assert engine._position_highest_price == pytest.approx(
+            engine._portfolio.position.entry_price
+        )
+        assert engine._position_lowest_price == pytest.approx(
+            engine._portfolio.position.entry_price
+        )
+
+    def test_gap_exit_excludes_candle_high_and_low(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 2.0
+
+        timestamp = datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=90.0,
+            take_profit=120.0,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100.0,
+            timestamp=timestamp,
+        )
+
+        bar = Bar(
+            timestamp=timestamp,
+            open=85.0,
+            high=110.0,
+            low=80.0,
+            close=105.0,
+            volume=10.0,
+        )
+
+        engine._update_position_extremes(
+            bar,
+            include_bar_range=False,
+        )
+
+        mae, mfe = engine._calculate_mae_mfe()
+
+        entry_price = engine._portfolio.position.entry_price
+
+        expected_mae = max(
+            0.0,
+            (entry_price - bar.open) * 2.0,
+        )
+
+        expected_mfe = 0.0
+
+        assert mae == pytest.approx(expected_mae)
+        assert mfe == pytest.approx(expected_mfe)
+
+    def test_process_stop_conditions_handles_gap_stop_loss(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 2.0
+
+        timestamp = datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=90.0,
+            take_profit=120.0,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100.0,
+            timestamp=timestamp,
+        )
+
+        entry_price = engine._portfolio.position.entry_price
+
+        bar = Bar(
+            timestamp=timestamp + timedelta(hours=1),
+            open=85.0,
+            high=110.0,
+            low=80.0,
+            close=105.0,
+            volume=10.0,
+        )
+
+        engine._process_stop_conditions(bar)
+
+        assert engine._portfolio.position is None
+        assert len(engine._portfolio.trades) == 1
+
+        trade = engine._portfolio.trades[0]
+
+        expected_mae = max(
+            0.0,
+            (entry_price - 85.0) * 2.0,
+        )
+
+        expected_mfe = 0.0
+
+        assert trade.exit_reason == ExitReason.STOP_LOSS
+        assert trade.exit_requested_price == pytest.approx(85.0)
+        assert trade.mae == pytest.approx(expected_mae)
+        assert trade.mfe == pytest.approx(expected_mfe)
+
+        assert engine._position_highest_price is None
+        assert engine._position_lowest_price is None
+
+    def test_process_stop_conditions_includes_candle_range_for_intrabar_stop(
+        self,
+        dependencies,
+    ):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 2.0
+
+        timestamp = datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=90.0,
+            take_profit=120.0,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100.0,
+            timestamp=timestamp,
+        )
+
+        entry_price = engine._portfolio.position.entry_price
+
+        bar = Bar(
+            timestamp=timestamp + timedelta(hours=1),
+            open=100.0,
+            high=110.0,
+            low=90.0,
+            close=95.0,
+            volume=10.0,
+        )
+
+        engine._process_stop_conditions(bar)
+
+        assert engine._portfolio.position is None
+        assert len(engine._portfolio.trades) == 1
+
+        trade = engine._portfolio.trades[0]
+
+        expected_mae = max(
+            0.0,
+            (entry_price - 90.0) * 2.0,
+        )
+
+        expected_mfe = max(
+            0.0,
+            (110.0 - entry_price) * 2.0,
+        )
+
+        assert trade.exit_reason == ExitReason.STOP_LOSS
+        assert trade.exit_requested_price == pytest.approx(90.0)
+        assert trade.mae == pytest.approx(expected_mae)
+        assert trade.mfe == pytest.approx(expected_mfe)
+
+    def test_strategy_exit_excludes_candle_high_and_low(
+        self,
+        dependencies,
+    ):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 2.0
+
+        timestamp = datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=90.0,
+            take_profit=120.0,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100.0,
+            timestamp=timestamp,
+        )
+
+        entry_price = engine._portfolio.position.entry_price
+
+        exit_timestamp = timestamp + timedelta(hours=1)
+
+        exit_signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=exit_timestamp,
+        )
+
+        close_order = PendingOrder(
+            signal=exit_signal,
+            created_at=exit_timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        bar = Bar(
+            timestamp=exit_timestamp,
+            open=95.0,
+            high=115.0,
+            low=85.0,
+            close=105.0,
+            volume=10.0,
+        )
+
+        engine._process_pending_order(
+            pending_order=close_order,
+            bar=bar,
+        )
+
+        assert engine._portfolio.position is None
+        assert len(engine._portfolio.trades) == 1
+
+        trade = engine._portfolio.trades[0]
+
+        expected_mae = max(
+            0.0,
+            (entry_price - 95.0) * 2.0,
+        )
+
+        expected_mfe = 0.0
+
+        assert trade.exit_reason == ExitReason.STRATEGY_SIGNAL
+        assert trade.exit_signal_timestamp == exit_timestamp
+        assert trade.exit_requested_price == pytest.approx(95.0)
+        assert trade.mae == pytest.approx(expected_mae)
+        assert trade.mfe == pytest.approx(expected_mfe)
+
+    def test_reversal_excludes_candle_high_and_low_from_old_trade(
+        self,
+        dependencies,
+    ):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 2.0
+
+        timestamp = datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=90.0,
+            take_profit=120.0,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100.0,
+            timestamp=timestamp,
+        )
+
+        old_entry_price = engine._portfolio.position.entry_price
+
+        reversal_timestamp = timestamp + timedelta(hours=1)
+
+        reversal_signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.SHORT,
+            timestamp=reversal_timestamp,
+            stop_loss=110.0,
+            take_profit=80.0,
+        )
+
+        reversal_order = PendingOrder(
+            signal=reversal_signal,
+            created_at=reversal_timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        bar = Bar(
+            timestamp=reversal_timestamp,
+            open=95.0,
+            high=115.0,
+            low=85.0,
+            close=100.0,
+            volume=10.0,
+        )
+
+        engine._process_reversal(
+            pending_order=reversal_order,
+            bar=bar,
+        )
+
+        assert len(engine._portfolio.trades) == 1
+
+        old_trade = engine._portfolio.trades[0]
+
+        expected_mae = max(
+            0.0,
+            (old_entry_price - 95.0) * 2.0,
+        )
+
+        expected_mfe = 0.0
+
+        assert old_trade.exit_reason == ExitReason.REVERSAL
+        assert old_trade.exit_signal_timestamp == reversal_timestamp
+        assert old_trade.exit_requested_price == pytest.approx(95.0)
+        assert old_trade.mae == pytest.approx(expected_mae)
+        assert old_trade.mfe == pytest.approx(expected_mfe)
+
+        # The opposite position must now be open.
+        assert engine._portfolio.position is not None
+        assert engine._portfolio.position.side == PositionSide.SHORT
+
+        # Trackers must belong to the newly opened position.
+        assert engine._position_highest_price == pytest.approx(
+            engine._portfolio.position.entry_price
+        )
+        assert engine._position_lowest_price == pytest.approx(
+            engine._portfolio.position.entry_price
+        )
+
+

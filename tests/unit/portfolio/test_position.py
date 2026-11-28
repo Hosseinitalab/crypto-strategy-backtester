@@ -9,11 +9,18 @@ from backtester.portfolio.position import Position
 
 @pytest.fixture
 def long_position():
+    entry_timestamp = datetime(
+        2026, 1, 1, 10, 0, tzinfo=timezone.utc
+    )
+
     return Position(
         side=PositionSide.LONG,
         quantity=0.01,
         entry_price=50000.0,
-        entry_timestamp=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+        entry_timestamp=entry_timestamp,
+        entry_signal_timestamp=entry_timestamp,
+        entry_requested_price=50000.0,
+        entry_slippage=0.0,
         entry_commission=0.5,
         stop_loss=49000.0,
         take_profit=52000.0,
@@ -23,11 +30,18 @@ def long_position():
 
 @pytest.fixture
 def short_position():
+    entry_timestamp = datetime(
+        2026, 1, 1, 10, 0, tzinfo=timezone.utc
+    )
+
     return Position(
         side=PositionSide.SHORT,
         quantity=0.01,
         entry_price=50000.0,
-        entry_timestamp=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
+        entry_timestamp=entry_timestamp,
+        entry_signal_timestamp=entry_timestamp,
+        entry_requested_price=50000.0,
+        entry_slippage=0.0,
         entry_commission=0.5,
         stop_loss=51000.0,
         take_profit=48000.0,
@@ -76,6 +90,9 @@ def test_position_without_take_profit(long_position):
         quantity=long_position.quantity,
         entry_price=long_position.entry_price,
         entry_timestamp=long_position.entry_timestamp,
+        entry_signal_timestamp=long_position.entry_signal_timestamp,
+        entry_requested_price=long_position.entry_requested_price,
+        entry_slippage=long_position.entry_slippage,
         entry_commission=long_position.entry_commission,
         stop_loss=long_position.stop_loss,
         take_profit=None,
@@ -92,6 +109,9 @@ def test_position_rejects_invalid_long_stop_loss(long_position):
             quantity=0.01,
             entry_price=50000.0,
             entry_timestamp=long_position.entry_timestamp,
+            entry_signal_timestamp=long_position.entry_signal_timestamp,
+            entry_requested_price=50000.0,
+            entry_slippage=0.0,
             entry_commission=0.5,
             stop_loss=51000.0,
             take_profit=52000.0,
@@ -106,6 +126,9 @@ def test_position_rejects_invalid_short_stop_loss(short_position):
             quantity=0.01,
             entry_price=50000.0,
             entry_timestamp=short_position.entry_timestamp,
+            entry_signal_timestamp=short_position.entry_signal_timestamp,
+            entry_requested_price=50000.0,
+            entry_slippage=0.0,
             entry_commission=0.5,
             stop_loss=49000.0,
             take_profit=48000.0,
@@ -120,6 +143,9 @@ def test_position_rejects_invalid_long_take_profit(long_position):
             quantity=0.01,
             entry_price=50000.0,
             entry_timestamp=long_position.entry_timestamp,
+            entry_signal_timestamp=long_position.entry_signal_timestamp,
+            entry_requested_price=50000.0,
+            entry_slippage=0.0,
             entry_commission=0.5,
             stop_loss=49000.0,
             take_profit=49000.0,
@@ -134,6 +160,9 @@ def test_position_rejects_invalid_short_take_profit(short_position):
             quantity=0.01,
             entry_price=50000.0,
             entry_timestamp=short_position.entry_timestamp,
+            entry_signal_timestamp=short_position.entry_signal_timestamp,
+            entry_requested_price=50000.0,
+            entry_slippage=0.0,
             entry_commission=0.5,
             stop_loss=51000.0,
             take_profit=51000.0,
@@ -148,6 +177,9 @@ def test_position_rejects_naive_timestamp():
             quantity=0.01,
             entry_price=50000.0,
             entry_timestamp=datetime(2026, 1, 1, 10, 0),
+            entry_signal_timestamp=datetime(2026, 1, 1, 10, 0),
+            entry_requested_price=50000.0,
+            entry_slippage=0.0,
             entry_commission=0.5,
             stop_loss=49000.0,
             take_profit=52000.0,
@@ -165,6 +197,7 @@ def test_position_rejects_naive_timestamp():
         ("leverage", -1, ValueError),
         ("quantity", True, TypeError),
         ("entry_price", "50000", TypeError),
+        ("leverage", 0.5, ValueError),
     ],
 )
 def test_position_rejects_invalid_numeric_values(
@@ -182,6 +215,9 @@ def test_position_rejects_invalid_numeric_values(
         "stop_loss": long_position.stop_loss,
         "take_profit": long_position.take_profit,
         "leverage": long_position.leverage,
+        "entry_signal_timestamp": long_position.entry_signal_timestamp,
+        "entry_requested_price": long_position.entry_requested_price,
+        "entry_slippage": long_position.entry_slippage,
     }
 
     values[field_name] = invalid_value
@@ -215,6 +251,9 @@ def test_position_rejects_invalid_commission_and_take_profit(
         "stop_loss": long_position.stop_loss,
         "take_profit": long_position.take_profit,
         "leverage": long_position.leverage,
+        "entry_signal_timestamp": long_position.entry_signal_timestamp,
+        "entry_requested_price": long_position.entry_requested_price,
+        "entry_slippage": long_position.entry_slippage,
     }
 
     values[field_name] = invalid_value
@@ -233,3 +272,77 @@ def test_position_rejects_invalid_current_price(
 ):
     with pytest.raises((TypeError, ValueError)):
         long_position.calculate_unrealized_pnl(invalid_price)
+
+
+def test_position_rejects_leverage_below_one(long_position):
+    values = {
+        "side": long_position.side,
+        "quantity": long_position.quantity,
+        "entry_price": long_position.entry_price,
+        "entry_timestamp": long_position.entry_timestamp,
+        "entry_commission": long_position.entry_commission,
+        "stop_loss": long_position.stop_loss,
+        "take_profit": long_position.take_profit,
+        "leverage": 0.5,
+        "entry_signal_timestamp": long_position.entry_signal_timestamp,
+        "entry_requested_price": long_position.entry_requested_price,
+        "entry_slippage": long_position.entry_slippage,
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="leverage must be greater than or equal to 1",
+    ):
+        Position(**values)
+
+
+def test_position_notional_value_overflow():
+    position = Position(
+        side=PositionSide.LONG,
+        quantity=1e308,
+        entry_price=1e308,
+        entry_timestamp=datetime(
+            2026, 1, 1, 10, 0, tzinfo=timezone.utc
+        ),
+        entry_signal_timestamp=datetime(
+            2026, 1, 1, 10, 0, tzinfo=timezone.utc
+        ),
+        entry_requested_price=1e308,
+        entry_slippage=0.0,
+        entry_commission=0.5,
+        stop_loss=1e307,
+        take_profit=1.1e308,
+        leverage=2.0,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Notional value calculation resulted in a non-finite value",
+    ):
+        _ = position.notional_value
+
+
+def test_position_unrealized_pnl_overflow():
+    position = Position(
+        side=PositionSide.LONG,
+        quantity=1e308,
+        entry_price=1e308,
+        entry_timestamp=datetime(
+            2026, 1, 1, 10, 0, tzinfo=timezone.utc
+        ),
+        entry_signal_timestamp=datetime(
+            2026, 1, 1, 10, 0, tzinfo=timezone.utc
+        ),
+        entry_requested_price=1e308,
+        entry_slippage=0.0,
+        entry_commission=0.5,
+        stop_loss=1e307,
+        take_profit=1.1e308,
+        leverage=2.0,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="Unrealized PnL calculation resulted in a non-finite value",
+    ):
+        position.calculate_unrealized_pnl(1e307)

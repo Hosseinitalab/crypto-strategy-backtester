@@ -81,6 +81,64 @@ def test_unregister_unknown_indicator():
         engine.unregister("unknown")
 
 
+def test_configurations_returns_registered_indicator_parameters():
+    engine = IndicatorEngine()
+
+    engine.register("sma_3", create_sma(period=3))
+    engine.register("sma_5", create_sma(period=5))
+
+    configurations = engine.configurations
+
+    assert configurations["sma_3"] == SMAParameters(period=3)
+    assert configurations["sma_5"] == SMAParameters(period=5)
+
+
+def test_configurations_returns_empty_mapping_when_no_indicators_registered():
+    engine = IndicatorEngine()
+
+    assert len(engine.configurations) == 0
+
+
+def test_configurations_returns_frozen_mapping():
+    engine = IndicatorEngine()
+
+    engine.register("sma_3", create_sma())
+
+    configurations = engine.configurations
+
+    assert isinstance(configurations, FrozenMapping)
+
+    with pytest.raises(TypeError):
+        configurations["sma_5"] = SMAParameters(period=5)
+
+
+def test_configurations_snapshot_is_independent_of_registration_changes():
+    engine = IndicatorEngine()
+
+    engine.register("sma_3", create_sma(period=3))
+
+    configurations = engine.configurations
+
+    engine.register("sma_5", create_sma(period=5))
+
+    assert len(configurations) == 1
+    assert "sma_3" in configurations
+    assert "sma_5" not in configurations
+
+
+def test_configurations_snapshot_is_independent_of_unregistration():
+    engine = IndicatorEngine()
+
+    engine.register("sma_3", create_sma(period=3))
+
+    configurations = engine.configurations
+
+    engine.unregister("sma_3")
+
+    assert "sma_3" in configurations
+    assert configurations["sma_3"] == SMAParameters(period=3)
+
+
 def test_registration_is_locked_after_processing():
     engine = IndicatorEngine()
 
@@ -92,6 +150,7 @@ def test_registration_is_locked_after_processing():
 
     with pytest.raises(RuntimeError):
         engine.unregister("sma_3")
+
 
 
 def test_update_all_indicators():
@@ -110,6 +169,7 @@ def test_update_all_indicators():
     assert outputs["sma_5"] is None
 
 
+
 def test_get_returns_latest_output():
     engine = IndicatorEngine()
 
@@ -119,6 +179,7 @@ def test_get_returns_latest_output():
         engine.update(create_bar(1000 + timestamp), group_id="BTCUSDT_1h")
 
     assert engine.get("sma_3").value == pytest.approx(102.0)
+
 
 
 def test_get_all_returns_independent_dictionary():
@@ -132,6 +193,7 @@ def test_get_all_returns_independent_dictionary():
     assert "fake" not in engine.get_all()
 
 
+
 def test_get_unknown_indicator():
     engine = IndicatorEngine()
 
@@ -139,11 +201,13 @@ def test_get_unknown_indicator():
         engine.get("unknown")
 
 
+
 def test_update_rejects_invalid_bar():
     engine = IndicatorEngine()
 
     with pytest.raises(TypeError):
         engine.update(object(), group_id="BTCUSDT_1h")
+
 
 
 def test_update_rejects_duplicate_timestamp():
@@ -157,6 +221,7 @@ def test_update_rejects_duplicate_timestamp():
         engine.update(create_bar(1000), group_id="BTCUSDT_1h")
 
 
+
 def test_update_rejects_older_timestamp():
     engine = IndicatorEngine()
 
@@ -166,6 +231,7 @@ def test_update_rejects_older_timestamp():
 
     with pytest.raises(Exception):
         engine.update(create_bar(1000), group_id="BTCUSDT_1h")
+
 
 
 def test_update_rolls_back_all_indicators_on_failure(monkeypatch):
@@ -201,6 +267,7 @@ def test_update_rolls_back_all_indicators_on_failure(monkeypatch):
     assert engine.get_state().last_timestamp == timestamp_before
 
 
+
 def test_reset_clears_indicator_states_and_outputs():
     engine = IndicatorEngine()
 
@@ -219,6 +286,7 @@ def test_reset_clears_indicator_states_and_outputs():
     assert sma_3.get_state().samples_count == 0
 
 
+
 def test_reset_allows_registration_again():
     engine = IndicatorEngine()
 
@@ -230,6 +298,7 @@ def test_reset_allows_registration_again():
     engine.register("sma_5", create_sma(period=5))
 
     assert engine.get("sma_5") is None
+
 
 
 def test_reset_allows_processing_older_timestamp():
@@ -246,6 +315,7 @@ def test_reset_allows_processing_older_timestamp():
     assert engine.get_state().last_timestamp == create_bar(1000).timestamp
 
 
+
 def test_get_state_creates_snapshot():
     engine = IndicatorEngine()
 
@@ -259,6 +329,7 @@ def test_get_state_creates_snapshot():
     assert "sma_3" in state.indicator_states
     assert "sma_3" in state.outputs
     assert state.last_timestamp == create_bar(1000).timestamp
+
 
 
 def test_set_state_restores_previous_state():
@@ -281,6 +352,8 @@ def test_set_state_restores_previous_state():
     assert sma.get_state() == saved_state.indicator_states["sma_3"]
     assert engine.get_state().group_id == saved_state.group_id  
 
+
+
 def test_set_state_rejects_different_registered_indicators():
     engine = IndicatorEngine()
     engine.register("sma_3", create_sma())
@@ -294,11 +367,13 @@ def test_set_state_rejects_different_registered_indicators():
         engine.set_state(saved_state)
 
 
+
 def test_set_state_rejects_invalid_state_type():
     engine = IndicatorEngine()
 
     with pytest.raises(TypeError):
         engine.set_state({})
+
 
 
 def test_set_state_is_atomic_on_failure():
@@ -336,6 +411,7 @@ def test_set_state_is_atomic_on_failure():
     assert sma_5.get_state() == previous_state.indicator_states["sma_5"]
 
 
+
 def test_group_transition_resets_all_indicators():
     engine = IndicatorEngine()
     sma = create_sma(period=3)
@@ -361,6 +437,7 @@ def test_group_transition_resets_all_indicators():
     assert outputs["sma"] is None
 
 
+
 def test_new_group_accepts_earlier_timestamp():
     engine = IndicatorEngine()
     sma = create_sma(period=3)
@@ -379,6 +456,7 @@ def test_new_group_accepts_earlier_timestamp():
     )
 
     assert outputs["sma"] is None
+
 
 
 def test_group_transition_rolls_back_on_failure(monkeypatch):

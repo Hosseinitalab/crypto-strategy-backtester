@@ -4,7 +4,16 @@ from enum import Enum
 from math import isfinite, isclose
 from numbers import Real
 
-from backtester.core.signals import PositionSide
+
+def _is_finite(value: Real) -> bool:
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+class OrderSide(Enum):
+    BUY = "buy"
+    SELL = "sell"
 
 
 class OrderType(Enum):
@@ -18,14 +27,14 @@ class OrderStatus(Enum):
 
 @dataclass(frozen=True)
 class Order:
-    side: PositionSide
+    side: OrderSide
     order_type: OrderType
     quantity: float
 
     def __post_init__(self):
 
-        if not isinstance(self.side, PositionSide):
-            raise TypeError("side must be a PositionSide")
+        if not isinstance(self.side, OrderSide):
+            raise TypeError("side must be an OrderSide")
 
         if not isinstance(self.order_type, OrderType):
             raise TypeError("order_type must be an OrderType")
@@ -36,7 +45,7 @@ class Order:
         ):
             raise TypeError("quantity must be numeric")
 
-        if not isfinite(self.quantity) or self.quantity <= 0:
+        if not _is_finite(self.quantity) or self.quantity <= 0:
             raise ValueError("quantity must be finite and positive")
 
 
@@ -65,7 +74,7 @@ class ExecutionResult:
             if isinstance(value, bool) or not isinstance(value, Real):
                 raise TypeError(f"{field_name} must be numeric")
 
-            if not isfinite(value):
+            if not _is_finite(value):
                 raise ValueError(f"{field_name} must be finite")
 
             if value < 0:
@@ -83,7 +92,7 @@ class ExecutionResult:
                 raise TypeError("executed_price must be numeric or None")
 
             if (
-                not isfinite(self.executed_price)
+                not _is_finite(self.executed_price)
                 or self.executed_price <= 0
             ):
                 raise ValueError(
@@ -101,6 +110,9 @@ class ExecutionResult:
                 abs(self.executed_price - self.requested_price)
                 * self.order.quantity
             )
+
+            if not _is_finite(expected_slippage):
+                raise ValueError("Calculated slippage must be finite")
 
             if not isclose(
                 self.slippage,

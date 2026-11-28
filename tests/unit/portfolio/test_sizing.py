@@ -1,13 +1,16 @@
-
 import pytest
 
-from backtester.portfolio.sizing import PositionSizer
+from backtester.portfolio.sizing import RiskBasedPositionSizer
+from fractions import Fraction
 
 
-class TestPositionSizer:
+sizer = RiskBasedPositionSizer()
+
+
+class TestRiskBasedPositionSizer:
 
     def test_calculate_quantity_with_commission(self):
-        quantity = PositionSizer.calculate_quantity(
+        quantity = sizer.calculate_quantity(
             equity=1000,
             risk_percentage=0.01,
             entry_price=50000,
@@ -20,7 +23,7 @@ class TestPositionSizer:
         assert quantity == pytest.approx(expected_quantity)
 
     def test_calculate_quantity_without_commission(self):
-        quantity = PositionSizer.calculate_quantity(
+        quantity = sizer.calculate_quantity(
             equity=1000,
             risk_percentage=0.01,
             entry_price=50000,
@@ -33,7 +36,7 @@ class TestPositionSizer:
         assert quantity == pytest.approx(expected_quantity)
 
     def test_calculate_quantity_for_short_position(self):
-        quantity = PositionSizer.calculate_quantity(
+        quantity = sizer.calculate_quantity(
             equity=1000,
             risk_percentage=0.01,
             entry_price=50000,
@@ -75,11 +78,11 @@ class TestPositionSizer:
         parameters[field_name] = value
 
         with pytest.raises(ValueError):
-            PositionSizer.calculate_quantity(**parameters)
+            sizer.calculate_quantity(**parameters)
 
     def test_equal_entry_price_and_stop_loss_raise_error(self):
         with pytest.raises(ValueError):
-            PositionSizer.calculate_quantity(
+            sizer.calculate_quantity(
                 equity=1000,
                 risk_percentage=0.01,
                 entry_price=50000,
@@ -109,7 +112,7 @@ class TestPositionSizer:
         parameters[field_name] = "invalid"
 
         with pytest.raises(TypeError):
-            PositionSizer.calculate_quantity(**parameters)
+            sizer.calculate_quantity(**parameters)
 
     @pytest.mark.parametrize(
         "field_name",
@@ -133,7 +136,7 @@ class TestPositionSizer:
         parameters[field_name] = True
 
         with pytest.raises(TypeError):
-            PositionSizer.calculate_quantity(**parameters)
+            sizer.calculate_quantity(**parameters)
 
     @pytest.mark.parametrize(
         "field_name",
@@ -165,14 +168,14 @@ class TestPositionSizer:
         parameters[field_name] = value
 
         with pytest.raises(ValueError):
-            PositionSizer.calculate_quantity(**parameters)
+            sizer.calculate_quantity(**parameters)
 
     def test_calculation_overflow_raises_value_error(self):
         with pytest.raises(
             ValueError,
             match="Position sizing calculation resulted in overflow",
         ):
-            PositionSizer.calculate_quantity(
+            sizer.calculate_quantity(
                 equity=1e308,
                 risk_percentage=0.99,
                 entry_price=1e308,
@@ -185,7 +188,7 @@ class TestPositionSizer:
             ValueError,
             match="Calculated quantity must be finite and greater than zero",
         ):
-            PositionSizer.calculate_quantity(
+            sizer.calculate_quantity(
                 equity=1e-300,
                 risk_percentage=1e-10,
                 entry_price=1e300,
@@ -198,7 +201,7 @@ class TestPositionSizer:
             ValueError,
             match="Calculated risk amount must be greater than zero",
         ):
-            PositionSizer.calculate_quantity(
+            sizer.calculate_quantity(
                 equity=1e-300,
                 risk_percentage=1e-100,
                 entry_price=1.0,
@@ -206,7 +209,25 @@ class TestPositionSizer:
                 commission_rate=0,
             )
 
+    def test_rejects_integer_too_large_for_float_conversion(self):
+        with pytest.raises(ValueError):
+            sizer.calculate_quantity(
+                equity=10 ** 1000,
+                risk_percentage=0.01,
+                entry_price=100.0,
+                stop_loss=95.0,
+                commission_rate=0.001,
+            )
 
-
-
-
+    def test_fraction_quantity_overflow_raises_value_error(self):
+        with pytest.raises(
+            ValueError,
+            match="Calculated quantity must be finite and greater than zero",
+        ):
+            sizer.calculate_quantity(
+                equity=Fraction(10**308, 1),
+                risk_percentage=Fraction(1, 2),
+                entry_price=Fraction(1, 10**308),
+                stop_loss=Fraction(2, 10**308),
+                commission_rate=Fraction(0, 1),
+            )

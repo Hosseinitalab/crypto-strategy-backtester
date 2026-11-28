@@ -1,3 +1,4 @@
+
 from datetime import datetime, timezone
 
 import pytest
@@ -129,3 +130,81 @@ def test_rsi_out_of_range_raises_error(strategy, bar, value):
 def test_invalid_bar_raises_error(strategy):
     with pytest.raises(TypeError):
         strategy.on_bar(None, make_indicators(50))
+
+
+def test_default_parameters():
+    strategy = RSIThresholdCrossoverStrategy()
+
+    assert strategy.parameters == {
+        "oversold_level": 30.0,
+        "overbought_level": 70.0,
+    }
+
+
+def test_custom_parameters():
+    strategy = RSIThresholdCrossoverStrategy(
+        oversold_level=25,
+        overbought_level=75,
+    )
+
+    assert strategy.parameters == {
+        "oversold_level": 25.0,
+        "overbought_level": 75.0,
+    }
+
+
+def test_custom_thresholds_are_used_for_signals(bar):
+    strategy = RSIThresholdCrossoverStrategy(
+        oversold_level=25,
+        overbought_level=75,
+    )
+
+    strategy.on_bar(bar, make_indicators(30))
+    signal = strategy.on_bar(bar, make_indicators(24))
+
+    assert signal is not None
+    assert signal.side == PositionSide.SHORT
+
+
+def test_parameters_are_immutable():
+    strategy = RSIThresholdCrossoverStrategy()
+
+    with pytest.raises(TypeError):
+        strategy.parameters["oversold_level"] = 20.0
+
+
+@pytest.mark.parametrize(
+    ("oversold", "overbought"),
+    [
+        (True, 70),
+        (30, False),
+        ("30", 70),
+        (30, "70"),
+    ],
+)
+def test_non_numeric_thresholds_raise_type_error(
+    oversold,
+    overbought,
+):
+    with pytest.raises(TypeError):
+        RSIThresholdCrossoverStrategy(oversold, overbought)
+
+
+@pytest.mark.parametrize(
+    ("oversold", "overbought"),
+    [
+        (-1, 70),
+        (30, 101),
+        (float("inf"), 70),
+        (30, float("nan")),
+        (70, 30),
+        (30, 30),
+    ],
+)
+def test_invalid_thresholds_raise_value_error(
+    oversold,
+    overbought,
+):
+    with pytest.raises(ValueError):
+        RSIThresholdCrossoverStrategy(oversold, overbought)
+

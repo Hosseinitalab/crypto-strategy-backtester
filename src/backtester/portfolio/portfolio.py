@@ -1,17 +1,31 @@
-
-from backtester.portfolio.models import EquityPoint, Trade
-from backtester.portfolio.position import Position
-
+from datetime import datetime
 from math import isfinite
 from numbers import Real
-from datetime import datetime
+from uuid import uuid4
 
 from backtester.core.exceptions import (
     InvalidParameterError,
     InvalidStateError,
 )
 from backtester.core.signals import PositionSide, Signal, SignalType
-from backtester.execution.models import ExecutionResult, OrderStatus
+from backtester.execution.models import (
+    ExecutionResult,
+    OrderSide,
+    OrderStatus,
+)
+from backtester.portfolio.models import (
+    EquityPoint,
+    Trade,
+    TradeCloseContext
+)
+from backtester.portfolio.position import Position
+
+
+def _is_finite(value: Real) -> bool:
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
 
 
 class Portfolio:
@@ -24,7 +38,7 @@ class Portfolio:
         ):
             raise TypeError("initial_balance must be a real number")
 
-        if not isfinite(initial_balance) or initial_balance <= 0:
+        if not _is_finite(initial_balance) or initial_balance <= 0:
             raise ValueError(
                 "initial_balance must be finite and greater than zero"
             )
@@ -46,6 +60,8 @@ class Portfolio:
         signal: Signal,
         execution_result: ExecutionResult,
         leverage: float,
+        entry_timestamp: datetime,
+        entry_signal_timestamp: datetime,
     ) -> None:
         # Validate portfolio state.
         if self._position is not None:
@@ -67,6 +83,35 @@ class Portfolio:
                 "A stop loss is required to open a position"
             )
 
+        # Validate entry timestamp.
+        if not isinstance(entry_timestamp, datetime):
+            raise TypeError("entry_timestamp must be a datetime")
+
+        if (
+            entry_timestamp.tzinfo is None
+            or entry_timestamp.utcoffset() is None
+        ):
+            raise InvalidParameterError(
+                "entry_timestamp must be timezone-aware"
+            )
+
+        # Validate entry signal timestamp.
+        if not isinstance(entry_signal_timestamp, datetime):
+            raise TypeError("entry_signal_timestamp must be a datetime")
+
+        if (
+            entry_signal_timestamp.tzinfo is None
+            or entry_signal_timestamp.utcoffset() is None
+        ):
+            raise InvalidParameterError(
+                "entry_signal_timestamp must be timezone-aware"
+            )
+
+        if entry_signal_timestamp > entry_timestamp:
+            raise InvalidParameterError(
+                "entry_signal_timestamp cannot be later than entry_timestamp"
+            )
+
         # Validate execution result.
         if not isinstance(execution_result, ExecutionResult):
             raise TypeError(
@@ -78,7 +123,13 @@ class Portfolio:
                 "Cannot open a position with an unfilled order"
             )
 
-        if execution_result.order.side != signal.side:
+        expected_order_side = (
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        )
+
+        if execution_result.order.side != expected_order_side:
             raise InvalidParameterError(
                 "Execution order side does not match signal side"
             )
@@ -87,9 +138,9 @@ class Portfolio:
         if isinstance(leverage, bool) or not isinstance(leverage, Real):
             raise TypeError("leverage must be a real number")
 
-        if not isfinite(leverage) or leverage <= 0:
+        if not _is_finite(leverage) or leverage < 1:
             raise InvalidParameterError(
-                "leverage must be finite and greater than zero"
+                "leverage must be finite and greater than or equal to 1"
             )
 
         # Extract execution information.
@@ -98,6 +149,8 @@ class Portfolio:
         quantity = execution_result.order.quantity
         stop_loss = signal.stop_loss
         take_profit = signal.take_profit
+        entry_requested_price = execution_result.requested_price
+        entry_slippage = execution_result.slippage
 
         # Validate stop-loss direction against actual execution price.
         if signal.side == PositionSide.LONG:
@@ -127,7 +180,10 @@ class Portfolio:
             side=signal.side,
             quantity=quantity,
             entry_price=entry_price,
-            entry_timestamp=signal.timestamp,
+            entry_timestamp=entry_timestamp,
+            entry_signal_timestamp=entry_signal_timestamp,
+            entry_requested_price=entry_requested_price,
+            entry_slippage=entry_slippage,
             entry_commission=entry_commission,
             stop_loss=stop_loss,
             take_profit=take_profit,
@@ -168,6 +224,7 @@ class Portfolio:
         self,
         execution_result: ExecutionResult,
         exit_timestamp: datetime,
+        context: TradeCloseContext,
     ) -> Trade:
         # Validate portfolio state.
         if self._position is None:
@@ -184,6 +241,12 @@ class Portfolio:
         if execution_result.status != OrderStatus.FILLED:
             raise InvalidStateError(
                 "Cannot close a position with an unfilled order"
+            )
+
+        # Validate close context.
+        if not isinstance(context, TradeCloseContext):
+            raise TypeError(
+                "context must be a TradeCloseContext"
             )
 
         # Validate exit timestamp.
@@ -206,13 +269,13 @@ class Portfolio:
             )
 
         # Validate execution order.
-        expected_side = (
-            PositionSide.SHORT
+        expected_order_side = (
+            OrderSide.SELL
             if position.side == PositionSide.LONG
-            else PositionSide.LONG
+            else OrderSide.BUY
         )
 
-        if execution_result.order.side != expected_side:
+        if execution_result.order.side != expected_order_side:
             raise InvalidParameterError(
                 "Execution order side does not match closing direction"
             )
@@ -224,6 +287,8 @@ class Portfolio:
 
         # Extract execution information.
         exit_price = execution_result.executed_price
+        exit_requested_price = execution_result.requested_price
+        exit_slippage = execution_result.slippage
         exit_commission = execution_result.commission
 
         # Calculate realized PnL.
@@ -243,17 +308,32 @@ class Portfolio:
 
         # Build the completed trade before modifying portfolio state.
         trade = Trade(
+            trade_id=uuid4(),
             side=position.side,
             quantity=position.quantity,
             entry_price=position.entry_price,
             exit_price=exit_price,
             entry_timestamp=position.entry_timestamp,
             exit_timestamp=exit_timestamp,
+            entry_signal_timestamp=position.entry_signal_timestamp,
+            exit_signal_timestamp=context.exit_signal_timestamp,
+            exit_reason=context.exit_reason,
+            initial_stop_loss=position.stop_loss,
+            initial_take_profit=position.take_profit,
+            entry_requested_price=position.entry_requested_price,
+            exit_requested_price=exit_requested_price,
+            entry_slippage=position.entry_slippage,
+            exit_slippage=exit_slippage,
             entry_commission=position.entry_commission,
             exit_commission=exit_commission,
             leverage=position.leverage,
             margin=position.margin,
+            mae=context.mae,
+            mfe=context.mfe,
         )
+
+        # Register the completed trade before committing portfolio state.
+        self._trades.append(trade)
 
         # Commit the new state.
         self._balance = new_balance
@@ -264,8 +344,6 @@ class Portfolio:
         self._used_margin = 0.0
         self._free_margin = new_balance
 
-        self._trades.append(trade)
-
         return trade
 
     def update_equity(self, current_price: float) -> None:
@@ -274,7 +352,7 @@ class Portfolio:
         ):
             raise TypeError("current_price must be a real number")
 
-        if not isfinite(current_price) or current_price <= 0:
+        if not _is_finite(current_price) or current_price <= 0:
             raise ValueError("current_price must be finite and positive")
 
         current_price = float(current_price)
@@ -317,7 +395,7 @@ class Portfolio:
         ):
             raise TypeError("current_price must be a real number.")
 
-        if not isfinite(current_price) or current_price <= 0:
+        if not _is_finite(current_price) or current_price <= 0:
             raise ValueError("current_price must be finite and positive.")
 
         current_price = float(current_price)
@@ -391,7 +469,7 @@ class Portfolio:
 
     @staticmethod
     def _validate_finite_result(value: float, name: str) -> float:
-        if not isfinite(value):
+        if not _is_finite(value):
             raise InvalidStateError(
                 f"{name} calculation resulted in a non-finite value"
             )
@@ -433,5 +511,3 @@ class Portfolio:
     @property
     def equity_curve(self) -> tuple[EquityPoint, ...]:
         return tuple(self._equity_curve)
-
-

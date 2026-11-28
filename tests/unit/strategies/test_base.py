@@ -48,3 +48,30 @@ def test_reset_can_be_called():
     strategy = TestValidStrategy()
 
     strategy.reset()
+
+
+def test_strategy_name_returns_class_name():
+    strategy = TestValidStrategy()
+
+    assert strategy.name == "TestValidStrategy"
+
+
+def test_strategy_parameters_are_empty_by_default():
+    strategy = TestValidStrategy()
+
+    assert strategy.parameters == {}
+
+
+def test_strategy_parameters_are_immutable():
+    strategy = TestValidStrategy()
+
+    with pytest.raises(TypeError):
+        strategy.parameters["period"] = 20
+
+
+def test_strategy_parameters_return_mapping():
+    from collections.abc import Mapping
+
+    strategy = TestValidStrategy()
+
+    assert isinstance(strategy.parameters, Mapping)

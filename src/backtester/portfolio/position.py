@@ -14,6 +14,9 @@ class Position:
 
     entry_price: float
     entry_timestamp: datetime
+    entry_signal_timestamp: datetime
+    entry_requested_price: float
+    entry_slippage: float
     entry_commission: float
 
     stop_loss: float
@@ -25,18 +28,34 @@ class Position:
         if not isinstance(self.side, PositionSide):
             raise TypeError("side must be a PositionSide")
 
-        if not isinstance(self.entry_timestamp, datetime):
-            raise TypeError("entry_timestamp must be a datetime")
-
-        if (
-            self.entry_timestamp.tzinfo is None
-            or self.entry_timestamp.utcoffset() is None
+        # Validate timestamps.
+        for field_name in (
+            "entry_timestamp",
+            "entry_signal_timestamp",
         ):
-            raise ValueError("entry_timestamp must be timezone-aware")
+            timestamp = getattr(self, field_name)
 
+            if not isinstance(timestamp, datetime):
+                raise TypeError(f"{field_name} must be a datetime")
+
+            if (
+                timestamp.tzinfo is None
+                or timestamp.utcoffset() is None
+            ):
+                raise ValueError(
+                    f"{field_name} must be timezone-aware"
+                )
+
+        if self.entry_signal_timestamp > self.entry_timestamp:
+            raise ValueError(
+                "entry_signal_timestamp cannot be later than entry_timestamp"
+            )
+
+        # Validate strictly positive numeric fields.
         for field_name in (
             "quantity",
             "entry_price",
+            "entry_requested_price",
             "stop_loss",
             "leverage",
         ):
@@ -45,35 +64,59 @@ class Position:
             if isinstance(value, bool) or not isinstance(value, Real):
                 raise TypeError(f"{field_name} must be a real number")
 
-            if not isfinite(value) or value <= 0:
+            try:
+                finite = isfinite(value)
+            except OverflowError:
+                finite = False
+
+            if not finite or value <= 0:
                 raise ValueError(
                     f"{field_name} must be finite and greater than zero"
                 )
 
+            if field_name == "leverage" and value < 1:
+                raise ValueError(
+                    "leverage must be greater than or equal to 1"
+                )
+
+        # Validate non-negative numeric fields.
+        for field_name in (
+            "entry_slippage",
+            "entry_commission",
+        ):
+            value = getattr(self, field_name)
+
+            if isinstance(value, bool) or not isinstance(value, Real):
+                raise TypeError(f"{field_name} must be a real number")
+
+            try:
+                finite = isfinite(value)
+            except OverflowError:
+                finite = False
+
+            if not finite or value < 0:
+                raise ValueError(
+                    f"{field_name} must be finite and non-negative"
+                )
+
+        # Validate take profit.
         if self.take_profit is not None:
             if isinstance(self.take_profit, bool) or not isinstance(
                 self.take_profit, Real
             ):
                 raise TypeError("take_profit must be a real number or None")
 
-            if not isfinite(self.take_profit) or self.take_profit <= 0:
+            try:
+                finite = isfinite(self.take_profit)
+            except OverflowError:
+                finite = False
+
+            if not finite or self.take_profit <= 0:
                 raise ValueError(
                     "take_profit must be finite and greater than zero"
                 )
 
-        if isinstance(self.entry_commission, bool) or not isinstance(
-            self.entry_commission, Real
-        ):
-            raise TypeError("entry_commission must be a real number")
-
-        if (
-            not isfinite(self.entry_commission)
-            or self.entry_commission < 0
-        ):
-            raise ValueError(
-                "entry_commission must be finite and non-negative"
-            )
-
+        # Validate stop-loss and take-profit direction.
         if self.side == PositionSide.LONG:
             if self.stop_loss >= self.entry_price:
                 raise ValueError(
@@ -104,7 +147,12 @@ class Position:
 
     @staticmethod
     def _validate_finite_result(value: float, name: str) -> float:
-        if not isfinite(value):
+        try:
+            finite = isfinite(value)
+        except OverflowError:
+            finite = False
+
+        if not finite:
             raise ValueError(
                 f"{name} calculation resulted in a non-finite value"
             )
@@ -113,7 +161,12 @@ class Position:
 
     @property
     def notional_value(self) -> float:
-        result = self.quantity * self.entry_price
+        try:
+            result = self.quantity * self.entry_price
+        except OverflowError as exc:
+            raise ValueError(
+                "Notional value calculation overflowed"
+            ) from exc
 
         return self._validate_finite_result(
             result, "Notional value"
@@ -121,7 +174,12 @@ class Position:
 
     @property
     def margin(self) -> float:
-        result = self.notional_value / self.leverage
+        try:
+            result = self.notional_value / self.leverage
+        except OverflowError as exc:
+            raise ValueError(
+                "Margin calculation overflowed"
+            ) from exc
 
         return self._validate_finite_result(
             result, "Margin"
@@ -133,15 +191,30 @@ class Position:
         ):
             raise TypeError("current_price must be a real number")
 
-        if not isfinite(current_price) or current_price <= 0:
+        try:
+            finite = isfinite(current_price)
+        except OverflowError:
+            finite = False
+
+        if not finite or current_price <= 0:
             raise ValueError(
                 "current_price must be finite and greater than zero"
             )
 
-        if self.side == PositionSide.LONG:
-            result = (current_price - self.entry_price) * self.quantity
-        else:
-            result = (self.entry_price - current_price) * self.quantity
+        try:
+            if self.side == PositionSide.LONG:
+                result = (
+                    current_price - self.entry_price
+                ) * self.quantity
+            else:
+                result = (
+                    self.entry_price - current_price
+                ) * self.quantity
+
+        except OverflowError as exc:
+            raise ValueError(
+                "Unrealized PnL calculation overflowed"
+            ) from exc
 
         return self._validate_finite_result(
             result, "Unrealized PnL"

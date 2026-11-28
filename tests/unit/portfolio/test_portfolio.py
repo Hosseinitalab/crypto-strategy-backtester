@@ -1,20 +1,26 @@
-import pytest
-
-from backtester.portfolio.portfolio import Portfolio
 from datetime import datetime, timezone
 
-from backtester.core.signals import PositionSide
-from backtester.portfolio.position import Position
+import pytest
 
-from backtester.core.exceptions import InvalidParameterError, InvalidStateError
-from backtester.core.signals import Signal, SignalType
+from backtester.core.exceptions import (
+    InvalidParameterError,
+    InvalidStateError,
+)
+from backtester.core.signals import (
+    PositionSide,
+    Signal,
+    SignalType,
+)
 from backtester.execution.models import (
     ExecutionResult,
     Order,
+    OrderSide,
     OrderStatus,
     OrderType,
 )
-from backtester.portfolio.models import EquityPoint
+from backtester.portfolio.models import EquityPoint, ExitReason
+from backtester.portfolio.portfolio import Portfolio, TradeCloseContext
+from backtester.portfolio.position import Position
 
 
 class TestPortfolioInitialization:
@@ -46,6 +52,10 @@ class TestPortfolioInitialization:
     def test_boolean_initial_balance_raises_type_error(self):
         with pytest.raises(TypeError):
             Portfolio(initial_balance=True)
+
+    def test_initial_balance_too_large_raises_value_error(self):
+        with pytest.raises(ValueError):
+            Portfolio(initial_balance=10**1000)
 
 
 class TestPortfolioProperties:
@@ -93,6 +103,9 @@ class TestPortfolioUpdateEquity:
             quantity=0.01,
             entry_price=50000,
             entry_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            entry_signal_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            entry_requested_price=50000,
+            entry_slippage=0.0,
             entry_commission=0.5,
             stop_loss=stop_loss,
             take_profit=None,
@@ -185,8 +198,16 @@ class TestPortfolioUpdateEquity:
         with pytest.raises(TypeError):
             portfolio.update_equity(current_price)
 
+    def test_update_equity_with_too_large_price_raises_value_error(self):
+        portfolio = Portfolio(initial_balance=1000)
+
+        with pytest.raises(ValueError):
+            portfolio.update_equity(current_price=10**1000)
+
 
 class TestPortfolioOpenPosition:
+
+    ENTRY_TIMESTAMP = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
     @staticmethod
     def create_signal(side=PositionSide.LONG, stop_loss=49000):
@@ -208,8 +229,15 @@ class TestPortfolioOpenPosition:
         status=OrderStatus.FILLED,
         requested_price=50000,
     ):
+
+        order_side = (
+            OrderSide.BUY
+            if side == PositionSide.LONG
+            else OrderSide.SELL
+        )
+
         order = Order(
-            side=side,
+            side=order_side,
             order_type=OrderType.MARKET,
             quantity=quantity,
         )
@@ -235,7 +263,7 @@ class TestPortfolioOpenPosition:
         signal = self.create_signal()
         execution = self.create_execution_result()
 
-        portfolio.open_position(signal, execution, leverage=10)
+        portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.position is not None
         assert portfolio.position.side == PositionSide.LONG
@@ -260,7 +288,7 @@ class TestPortfolioOpenPosition:
             side=PositionSide.SHORT,
         )
 
-        portfolio.open_position(signal, execution, leverage=10)
+        portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.position.side == PositionSide.SHORT
         assert portfolio.position.stop_loss == pytest.approx(51000)
@@ -278,7 +306,7 @@ class TestPortfolioOpenPosition:
         )
         execution = self.create_execution_result()
 
-        portfolio.open_position(signal, execution, leverage=10)
+        portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.position.take_profit == pytest.approx(52000)
 
@@ -287,12 +315,13 @@ class TestPortfolioOpenPosition:
         signal = self.create_signal()
         execution = self.create_execution_result()
 
-        portfolio.open_position(signal, execution, leverage=10)
+        portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         with pytest.raises(InvalidStateError):
-            portfolio.open_position(signal, execution, leverage=10)
+            portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
     def test_rejected_execution_raises_error(self):
+
         portfolio = Portfolio(initial_balance=1000)
         signal = self.create_signal()
         execution = self.create_execution_result(
@@ -300,7 +329,7 @@ class TestPortfolioOpenPosition:
         )
 
         with pytest.raises(InvalidStateError):
-            portfolio.open_position(signal, execution, leverage=10)
+            portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.balance == 1000
         assert portfolio.position is None
@@ -317,7 +346,7 @@ class TestPortfolioOpenPosition:
         execution = self.create_execution_result()
 
         with pytest.raises(InvalidParameterError):
-            portfolio.open_position(signal, execution, leverage=10)
+            portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.balance == 1000
         assert portfolio.position is None
@@ -328,7 +357,7 @@ class TestPortfolioOpenPosition:
         execution = self.create_execution_result(executed_price=48000)
 
         with pytest.raises(InvalidParameterError):
-            portfolio.open_position(signal, execution, leverage=10)
+            portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.balance == 1000
         assert portfolio.position is None
@@ -339,7 +368,7 @@ class TestPortfolioOpenPosition:
         execution = self.create_execution_result(quantity=1)
 
         with pytest.raises(InvalidStateError):
-            portfolio.open_position(signal, execution, leverage=10)
+            portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.balance == 100
         assert portfolio.position is None
@@ -351,7 +380,7 @@ class TestPortfolioOpenPosition:
         execution = self.create_execution_result()
 
         with pytest.raises(InvalidParameterError):
-            portfolio.open_position(signal, execution, leverage=leverage)
+            portfolio.open_position(signal, execution, leverage=leverage, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.balance == 1000
         assert portfolio.position is None
@@ -366,54 +395,146 @@ class TestPortfolioOpenPosition:
         execution = self.create_execution_result()
 
         with pytest.raises(InvalidParameterError):
-            portfolio.open_position(signal, execution, leverage=10)
+            portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.balance == 1000
         assert portfolio.position is None
 
     def test_execution_side_mismatch_is_rejected(self):
+
         portfolio = Portfolio(initial_balance=1000)
         signal = self.create_signal(side=PositionSide.LONG)
         execution = self.create_execution_result(side=PositionSide.SHORT)
 
         with pytest.raises(InvalidParameterError):
-            portfolio.open_position(signal, execution, leverage=10)
+            portfolio.open_position(signal, execution, leverage=10, entry_timestamp=self.ENTRY_TIMESTAMP, entry_signal_timestamp=signal.timestamp)
 
         assert portfolio.balance == 1000
         assert portfolio.position is None
+
+    def test_open_position_uses_execution_timestamp(self):
+        portfolio = Portfolio(initial_balance=1000)
+        signal = self.create_signal()
+        execution = self.create_execution_result()
+
+        execution_timestamp = datetime(
+            2026, 1, 1, 1, tzinfo=timezone.utc
+        )
+
+        portfolio.open_position(
+            signal=signal,
+            execution_result=execution,
+            leverage=10,
+            entry_timestamp=execution_timestamp,
+            entry_signal_timestamp=signal.timestamp,
+        )
+
+        assert portfolio.position.entry_timestamp == execution_timestamp
+        assert portfolio.position.entry_timestamp != signal.timestamp
+
+    def test_naive_entry_timestamp_is_rejected(self):
+        portfolio = Portfolio(initial_balance=1000)
+        signal = self.create_signal()
+        execution = self.create_execution_result()
+
+        with pytest.raises(InvalidParameterError):
+            portfolio.open_position(
+                signal=signal,
+                execution_result=execution,
+                leverage=10,
+                entry_timestamp=datetime(2026, 1, 1, 1),
+                entry_signal_timestamp=signal.timestamp,
+            )
+
+        assert portfolio.position is None
+        assert portfolio.balance == 1000
+
+    def test_invalid_entry_timestamp_type_is_rejected(self):
+        portfolio = Portfolio(initial_balance=1000)
+        signal = self.create_signal()
+        execution = self.create_execution_result()
+
+        with pytest.raises(TypeError):
+            portfolio.open_position(
+                signal=signal,
+                execution_result=execution,
+                leverage=10,
+                entry_timestamp="2026-01-01 01:00:00",
+                entry_signal_timestamp=signal.timestamp,
+            )
+
+        assert portfolio.position is None
+        assert portfolio.balance == 1000
+
+    def test_entry_timestamp_is_required(self):
+        portfolio = Portfolio(initial_balance=1000)
+        signal = self.create_signal()
+        execution = self.create_execution_result()
+
+        with pytest.raises(TypeError):
+            portfolio.open_position(
+                signal=signal,
+                execution_result=execution,
+                leverage=10,
+                entry_signal_timestamp=signal.timestamp,
+            )
+
+        assert portfolio.position is None
+        assert portfolio.balance == 1000
 
 
 class TestPortfolioClosePosition:
 
     @staticmethod
+    def create_close_context(exit_timestamp):
+        return TradeCloseContext(
+            exit_reason=ExitReason.STRATEGY_SIGNAL,
+            exit_signal_timestamp=exit_timestamp,
+            mae=0.0,
+            mfe=0.0,
+        )
+
     def create_execution_result(
-        side=PositionSide.SHORT,
-        quantity=0.01,
-        executed_price=52000,
-        commission=0.52,
-        status=OrderStatus.FILLED,
-        requested_price=52000,
-    ):
+        self,
+        side: PositionSide = PositionSide.LONG,
+        quantity: float = 0.01,
+        requested_price: float = 52000,
+        executed_price: float = 52000,
+        commission: float = 0.52,
+        status: OrderStatus = OrderStatus.FILLED,
+    ) -> ExecutionResult:
+
+        order_side = (
+            OrderSide.SELL
+            if side == PositionSide.LONG
+            else OrderSide.BUY
+        )
+
         order = Order(
-            side=side,
+            side=order_side,
             order_type=OrderType.MARKET,
             quantity=quantity,
         )
-
-        is_filled = status == OrderStatus.FILLED
 
         return ExecutionResult(
             order=order,
             status=status,
             requested_price=requested_price,
-            executed_price=executed_price if is_filled else None,
-            commission=commission if is_filled else 0,
+            executed_price=(
+                executed_price
+                if status == OrderStatus.FILLED
+                else None
+            ),
+            commission=(
+                commission
+                if status == OrderStatus.FILLED
+                else 0.0
+            ),
             slippage=(
                 abs(executed_price - requested_price) * quantity
-                if is_filled
-                else 0
+                if status == OrderStatus.FILLED
+                else 0.0
             ),
-            message=None,
         )
 
     def test_close_long_position(self):
@@ -428,6 +549,8 @@ class TestPortfolioClosePosition:
             signal=entry_signal,
             execution_result=entry_execution,
             leverage=10,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=entry_signal.timestamp,
         )
 
         exit_execution = self.create_execution_result()
@@ -436,6 +559,9 @@ class TestPortfolioClosePosition:
             execution_result=exit_execution,
             exit_timestamp=datetime(
                 2026, 1, 1, 1, tzinfo=timezone.utc
+            ),
+            context=self.create_close_context(
+                datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
             ),
         )
 
@@ -457,6 +583,7 @@ class TestPortfolioClosePosition:
         assert portfolio.trades[0] == trade
 
     def test_close_short_position(self):
+
         portfolio = Portfolio(initial_balance=1000)
 
         entry_signal = TestPortfolioOpenPosition.create_signal(
@@ -473,10 +600,12 @@ class TestPortfolioClosePosition:
             signal=entry_signal,
             execution_result=entry_execution,
             leverage=10,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=entry_signal.timestamp,
         )
 
         exit_execution = self.create_execution_result(
-            side=PositionSide.LONG,
+            side=PositionSide.SHORT,
             executed_price=48000,
             commission=0.48,
         )
@@ -485,6 +614,9 @@ class TestPortfolioClosePosition:
             execution_result=exit_execution,
             exit_timestamp=datetime(
                 2026, 1, 1, 1, tzinfo=timezone.utc
+            ),
+            context=self.create_close_context(
+                datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
             ),
         )
 
@@ -516,6 +648,9 @@ class TestPortfolioClosePosition:
                 exit_timestamp=datetime(
                     2026, 1, 1, 1, tzinfo=timezone.utc
                 ),
+                context=self.create_close_context(
+                    datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
+                ),
             )
 
     def test_rejected_execution_raises_error(self):
@@ -530,6 +665,8 @@ class TestPortfolioClosePosition:
             signal=entry_signal,
             execution_result=entry_execution,
             leverage=2,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=entry_signal.timestamp,
         )
 
         initial_balance = portfolio.balance
@@ -546,6 +683,9 @@ class TestPortfolioClosePosition:
                 exit_timestamp=datetime(
                     2026, 1, 1, 1, tzinfo=timezone.utc
                 ),
+                context=self.create_close_context(
+                    datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
+                ),
             )
 
         assert portfolio.balance == initial_balance
@@ -561,6 +701,8 @@ class TestPortfolioClosePosition:
             signal=open_position_test.create_signal(),
             execution_result=open_position_test.create_execution_result(),
             leverage=2,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=open_position_test.create_signal().timestamp,
         )
 
         with pytest.raises(TypeError):
@@ -568,6 +710,9 @@ class TestPortfolioClosePosition:
                 execution_result=None,
                 exit_timestamp=datetime(
                     2026, 1, 1, 1, tzinfo=timezone.utc
+                ),
+                context=self.create_close_context(
+                    datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
                 ),
             )
 
@@ -580,6 +725,8 @@ class TestPortfolioClosePosition:
             signal=open_position_test.create_signal(),
             execution_result=open_position_test.create_execution_result(),
             leverage=2,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=open_position_test.create_signal().timestamp,
         )
 
         exit_execution = self.create_execution_result()
@@ -588,6 +735,9 @@ class TestPortfolioClosePosition:
             portfolio.close_position(
                 execution_result=exit_execution,
                 exit_timestamp="2026-01-01 01:00:00",
+                context=self.create_close_context(
+                    datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
+                ),
             )
 
     def test_naive_exit_timestamp_raises_error(self):
@@ -599,6 +749,8 @@ class TestPortfolioClosePosition:
             signal=open_position_test.create_signal(),
             execution_result=open_position_test.create_execution_result(),
             leverage=2,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=open_position_test.create_signal().timestamp,
         )
 
         initial_balance = portfolio.balance
@@ -611,6 +763,9 @@ class TestPortfolioClosePosition:
             portfolio.close_position(
                 execution_result=exit_execution,
                 exit_timestamp=datetime(2026, 1, 1, 1),
+                context=self.create_close_context(
+                    datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
+                ),
             )
 
         assert portfolio.balance == initial_balance
@@ -636,6 +791,8 @@ class TestPortfolioClosePosition:
             signal=open_position_test.create_signal(),
             execution_result=open_position_test.create_execution_result(),
             leverage=2,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=open_position_test.create_signal().timestamp,
         )
 
         exit_execution = self.create_execution_result()
@@ -644,6 +801,7 @@ class TestPortfolioClosePosition:
             portfolio.close_position(
                 execution_result=exit_execution,
                 exit_timestamp=exit_timestamp,
+                context=self.create_close_context(exit_timestamp),
             )
 
     def test_execution_side_mismatch_raises_error(self):
@@ -655,6 +813,8 @@ class TestPortfolioClosePosition:
             signal=open_position_test.create_signal(),
             execution_result=open_position_test.create_execution_result(),
             leverage=2,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=open_position_test.create_signal().timestamp,
         )
 
         initial_balance = portfolio.balance
@@ -662,7 +822,7 @@ class TestPortfolioClosePosition:
         initial_trades = portfolio.trades
 
         exit_execution = self.create_execution_result(
-            side=PositionSide.LONG,
+            side=PositionSide.SHORT,
         )
 
         with pytest.raises(InvalidParameterError):
@@ -670,6 +830,9 @@ class TestPortfolioClosePosition:
                 execution_result=exit_execution,
                 exit_timestamp=datetime(
                     2026, 1, 1, 1, tzinfo=timezone.utc
+                ),
+                context=self.create_close_context(
+                    datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
                 ),
             )
 
@@ -686,6 +849,8 @@ class TestPortfolioClosePosition:
             signal=open_position_test.create_signal(),
             execution_result=open_position_test.create_execution_result(),
             leverage=2,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=open_position_test.create_signal().timestamp,
         )
 
         initial_balance = portfolio.balance
@@ -704,6 +869,9 @@ class TestPortfolioClosePosition:
                 exit_timestamp=datetime(
                     2026, 1, 1, 1, tzinfo=timezone.utc
                 ),
+                context=self.create_close_context(
+                    datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
+                ),
             )
 
         assert portfolio.balance == initial_balance
@@ -721,10 +889,12 @@ class TestPortfolioClosePosition:
             signal=open_position_test.create_signal(),
             execution_result=open_position_test.create_execution_result(),
             leverage=2,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=open_position_test.create_signal().timestamp,
         )
 
         exit_execution = self.create_execution_result(
-            side=PositionSide.SHORT,
+            side=PositionSide.LONG,
             executed_price=48000,
             commission=0.48,
         )
@@ -733,6 +903,9 @@ class TestPortfolioClosePosition:
             execution_result=exit_execution,
             exit_timestamp=datetime(
                 2026, 1, 1, 1, tzinfo=timezone.utc
+            ),
+            context=self.create_close_context(
+                datetime(2026, 1, 1, 1, tzinfo=timezone.utc)
             ),
         )
 
@@ -796,6 +969,8 @@ class TestPortfolioRecordEquity:
             signal=signal,
             execution_result=execution_result,
             leverage=2,
+            entry_timestamp=entry_timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
         timestamp = datetime(
@@ -945,6 +1120,8 @@ class TestPortfolioRecordEquity:
             signal=open_position_test.create_signal(),
             execution_result=open_position_test.create_execution_result(),
             leverage=10,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=open_position_test.create_signal().timestamp,
         )
 
         initial_balance = portfolio.balance
@@ -978,3 +1155,13 @@ class TestPortfolioRecordEquity:
         assert portfolio.unrealized_pnl == initial_unrealized_pnl
         assert portfolio.equity_curve == initial_equity_curve
 
+    def test_record_equity_with_too_large_price_raises_value_error(self):
+        portfolio = Portfolio(initial_balance=1000)
+
+        timestamp = datetime.now().astimezone()
+
+        with pytest.raises(ValueError):
+            portfolio.record_equity(
+                timestamp=timestamp,
+                current_price=10**1000,
+            )

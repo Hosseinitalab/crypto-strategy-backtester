@@ -1,21 +1,24 @@
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import pytest
 
+from backtester.portfolio.models import ExitReason, TradeCloseContext
 from backtester.core.signals import Signal, SignalType, PositionSide
 from backtester.execution.factory import OrderFactory
 from backtester.execution.simulator import ExecutionSimulator
 from backtester.portfolio.portfolio import Portfolio
-from backtester.portfolio.sizing import PositionSizer
+from backtester.portfolio.sizing import RiskBasedPositionSizer
 from backtester.core.exceptions import (
     InvalidStateError,
     InvalidParameterError,
 )
 from backtester.execution.models import (
     Order,
+    OrderSide,
     OrderType,
     OrderStatus,
     ExecutionResult,
 )
+
 
 def test_open_long_position_integration():
 
@@ -26,8 +29,10 @@ def test_open_long_position_integration():
     stop_loss = 95.0
     commission_rate = 0.001
     leverage = 2.0
+    entry_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc)
 
     portfolio = Portfolio(initial_balance=initial_balance)
+    sizer = RiskBasedPositionSizer()
 
     simulator = ExecutionSimulator(
         commission_rate=commission_rate,
@@ -43,7 +48,7 @@ def test_open_long_position_integration():
     )
 
     # Act: calculate position quantity
-    quantity = PositionSizer.calculate_quantity(
+    quantity = sizer.calculate_quantity(
         equity=portfolio.equity,
         risk_percentage=risk_percentage,
         entry_price=market_price,
@@ -67,6 +72,8 @@ def test_open_long_position_integration():
         signal=signal,
         execution_result=execution_result,
         leverage=leverage,
+        entry_timestamp=entry_timestamp,
+        entry_signal_timestamp=signal.timestamp,
     )
 
     # Assert: verify the opened position
@@ -111,6 +118,7 @@ def test_long_position_equity_updates_after_price_change():
     stop_loss = 95.0
     leverage = 2.0
     quantity = 10.0
+    entry_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc)
 
     portfolio = Portfolio(initial_balance=initial_balance)
 
@@ -141,6 +149,8 @@ def test_long_position_equity_updates_after_price_change():
         signal=signal,
         execution_result=execution_result,
         leverage=leverage,
+        entry_timestamp=entry_timestamp,
+        entry_signal_timestamp=signal.timestamp,
     )
 
     # Act
@@ -214,11 +224,13 @@ def test_close_long_position_and_realize_profit():
         signal=entry_signal,
         execution_result=entry_result,
         leverage=leverage,
+        entry_timestamp=entry_signal.timestamp,
+        entry_signal_timestamp=entry_signal.timestamp,
     )
 
     # Create and execute the exit order
     exit_order = Order(
-        side=PositionSide.SHORT,
+        side=OrderSide.SELL,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -236,6 +248,12 @@ def test_close_long_position_and_realize_profit():
     portfolio.close_position(
         execution_result=exit_result,
         exit_timestamp=exit_timestamp,
+        context=TradeCloseContext(
+            exit_reason=ExitReason.STRATEGY_SIGNAL,
+            exit_signal_timestamp=exit_timestamp,
+            mae=0.0,
+            mfe=(exit_price - entry_price) * quantity,
+        ),
     )
 
     # Expected values
@@ -268,6 +286,43 @@ def test_close_long_position_and_realize_profit():
     assert trade.net_pnl == pytest.approx(
         gross_pnl - entry_commission - exit_commission
     )
+
+    # Trade Tracking assertions
+    assert trade.side == PositionSide.LONG
+    assert trade.quantity == pytest.approx(quantity)
+
+    assert trade.entry_price == pytest.approx(entry_price)
+    assert trade.exit_price == pytest.approx(exit_price)
+
+    assert trade.entry_timestamp == entry_signal.timestamp
+    assert trade.entry_signal_timestamp == entry_signal.timestamp
+    assert trade.exit_timestamp == exit_timestamp
+    assert trade.exit_signal_timestamp == exit_timestamp
+
+    assert trade.exit_reason == ExitReason.STRATEGY_SIGNAL
+
+    assert trade.initial_stop_loss == pytest.approx(stop_loss)
+    assert trade.initial_take_profit is None
+
+    assert trade.entry_requested_price == pytest.approx(entry_price)
+    assert trade.exit_requested_price == pytest.approx(exit_price)
+
+    assert trade.entry_slippage == pytest.approx(0.0)
+    assert trade.exit_slippage == pytest.approx(0.0)
+
+    assert trade.leverage == pytest.approx(leverage)
+    assert trade.margin == pytest.approx(
+        quantity * entry_price / leverage
+    )
+
+    assert trade.mae == pytest.approx(0.0)
+    assert trade.mfe == pytest.approx(
+        (exit_price - entry_price) * quantity
+    )
+
+    assert trade.trade_id is not None
+    assert trade.duration == timedelta(hours=1)
+
 
 
 def test_equity_curve_records_open_and_closed_position():
@@ -322,6 +377,8 @@ def test_equity_curve_records_open_and_closed_position():
         signal=entry_signal,
         execution_result=entry_result,
         leverage=leverage,
+        entry_timestamp=entry_timestamp,
+        entry_signal_timestamp=entry_signal.timestamp,
     )
 
     # Record equity while position is open
@@ -334,7 +391,7 @@ def test_equity_curve_records_open_and_closed_position():
 
     # Close position
     exit_order = Order(
-        side=PositionSide.SHORT,
+        side=OrderSide.SELL,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -344,9 +401,15 @@ def test_equity_curve_records_open_and_closed_position():
         market_price=exit_price,
     )
 
-    portfolio.close_position(
+    trade = portfolio.close_position(
         execution_result=exit_result,
         exit_timestamp=exit_timestamp,
+        context=TradeCloseContext(
+            exit_reason=ExitReason.STRATEGY_SIGNAL,
+            exit_signal_timestamp=exit_timestamp,
+            mae=0.0,
+            mfe=(market_price - entry_price) * quantity,
+        ),
     )
 
     # Record equity after closing
@@ -415,6 +478,25 @@ def test_equity_curve_records_open_and_closed_position():
     )
     assert closed_point.unrealized_pnl == pytest.approx(0.0)
 
+    # Verify trade details
+    assert trade.side == PositionSide.LONG
+    assert trade.quantity == pytest.approx(quantity)
+
+    assert trade.entry_price == pytest.approx(entry_price)
+    assert trade.exit_price == pytest.approx(exit_price)
+
+    assert trade.entry_timestamp == entry_signal.timestamp
+    assert trade.exit_timestamp == exit_timestamp
+
+    assert trade.leverage == pytest.approx(leverage)
+    assert trade.margin == pytest.approx(
+        quantity * entry_price / leverage
+    )
+
+    # Verify portfolio state
+    assert portfolio.initial_balance == pytest.approx(initial_balance)
+    assert len(portfolio.trades) == 1
+
 
 def test_short_position_lifecycle():
 
@@ -463,6 +545,8 @@ def test_short_position_lifecycle():
         signal=entry_signal,
         execution_result=entry_result,
         leverage=leverage,
+        entry_timestamp=entry_timestamp,
+        entry_signal_timestamp=entry_signal.timestamp,
     )
 
     # Update equity after price decrease
@@ -499,7 +583,7 @@ def test_short_position_lifecycle():
 
     # Close SHORT position
     exit_order = Order(
-        side=PositionSide.LONG,
+        side=OrderSide.BUY,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -509,9 +593,15 @@ def test_short_position_lifecycle():
         market_price=exit_price,
     )
 
-    portfolio.close_position(
+    trade = portfolio.close_position(
         execution_result=exit_result,
         exit_timestamp=exit_timestamp,
+        context=TradeCloseContext(
+            exit_reason=ExitReason.STRATEGY_SIGNAL,
+            exit_signal_timestamp=exit_timestamp,
+            mae=0.0,
+            mfe=(entry_price - exit_price) * quantity,
+        ),
     )
 
     # Verify realized PnL and final portfolio state
@@ -554,6 +644,50 @@ def test_short_position_lifecycle():
         - expected_entry_commission
         - expected_exit_commission
     )
+    # Verify completed trade details
+    assert trade is portfolio.trades[0]
+
+    assert trade.side == PositionSide.SHORT
+    assert trade.quantity == pytest.approx(quantity)
+
+    assert trade.entry_price == pytest.approx(entry_price)
+    assert trade.exit_price == pytest.approx(exit_price)
+
+    assert trade.entry_timestamp == entry_timestamp
+    assert trade.exit_timestamp == exit_timestamp
+
+    assert trade.entry_commission == pytest.approx(
+        expected_entry_commission
+    )
+    assert trade.exit_commission == pytest.approx(
+        expected_exit_commission
+    )
+
+    assert trade.leverage == pytest.approx(leverage)
+    assert trade.margin == pytest.approx(
+        quantity * entry_price / leverage
+    )
+
+    # Additional Trade Tracking assertions
+    assert trade.entry_signal_timestamp == entry_timestamp
+    assert trade.exit_signal_timestamp == exit_timestamp
+
+    assert trade.exit_reason == ExitReason.STRATEGY_SIGNAL
+
+    assert trade.initial_stop_loss == pytest.approx(105.0)
+    assert trade.initial_take_profit is None
+
+    assert trade.entry_requested_price == pytest.approx(entry_price)
+    assert trade.exit_requested_price == pytest.approx(exit_price)
+
+    assert trade.entry_slippage == pytest.approx(0.0)
+    assert trade.exit_slippage == pytest.approx(0.0)
+
+    assert trade.mae == pytest.approx(0.0)
+    assert trade.mfe == pytest.approx(gross_pnl)
+
+    assert trade.trade_id is not None
+    assert trade.duration == timedelta(hours=1)
 
 
 def test_rejected_entry_order_does_not_change_portfolio():
@@ -591,6 +725,8 @@ def test_rejected_entry_order_does_not_change_portfolio():
             signal=signal,
             execution_result=rejected_result,
             leverage=2.0,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     # Portfolio must remain unchanged
@@ -645,6 +781,8 @@ def test_rejected_exit_order_preserves_open_position():
         signal=entry_signal,
         execution_result=entry_result,
         leverage=leverage,
+        entry_timestamp=entry_signal.timestamp,
+        entry_signal_timestamp=entry_signal.timestamp,
     )
 
     # Snapshot portfolio state before rejected exit
@@ -653,9 +791,12 @@ def test_rejected_exit_order_preserves_open_position():
     equity_before = portfolio.equity
     used_margin_before = portfolio.used_margin
     free_margin_before = portfolio.free_margin
+    equity_curve_length_before = len(portfolio.equity_curve)
+
+    unrealized_pnl_before = portfolio.unrealized_pnl
 
     exit_order = Order(
-        side=PositionSide.SHORT,
+        side=OrderSide.BUY,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -677,6 +818,14 @@ def test_rejected_exit_order_preserves_open_position():
             exit_timestamp=datetime(
                 2026, 1, 1, 1, tzinfo=timezone.utc
             ),
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=datetime(
+                    2026, 1, 1, 1, tzinfo=timezone.utc
+                ),
+                mae=0.0,
+                mfe=0.0,
+            ),
         )
 
     # The original position and accounting must remain unchanged
@@ -687,6 +836,11 @@ def test_rejected_exit_order_preserves_open_position():
     assert portfolio.free_margin == pytest.approx(free_margin_before)
 
     assert len(portfolio.trades) == 0
+
+    assert portfolio.unrealized_pnl == pytest.approx(
+    unrealized_pnl_before
+    )
+    assert len(portfolio.equity_curve) == equity_curve_length_before
 
 
 def test_open_position_rejected_when_free_margin_is_insufficient():
@@ -735,6 +889,8 @@ def test_open_position_rejected_when_free_margin_is_insufficient():
             signal=signal,
             execution_result=execution_result,
             leverage=leverage,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     # Portfolio must remain unchanged
@@ -753,7 +909,7 @@ def test_close_position_rejected_when_no_position_is_open():
     portfolio = Portfolio(initial_balance=initial_balance)
 
     order = Order(
-        side=PositionSide.SHORT,
+        side=OrderSide.BUY,
         order_type=OrderType.MARKET,
         quantity=10.0,
     )
@@ -772,6 +928,14 @@ def test_close_position_rejected_when_no_position_is_open():
             execution_result=execution_result,
             exit_timestamp=datetime(
                 2026, 1, 1, 1, tzinfo=timezone.utc
+            ),
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=datetime(
+                    2026, 1, 1, 1, tzinfo=timezone.utc
+                ),
+                mae=0.0,
+                mfe=0.0,
             ),
         )
 
@@ -827,6 +991,8 @@ def test_open_second_position_rejected():
         signal=first_signal,
         execution_result=first_result,
         leverage=leverage,
+        entry_timestamp=first_signal.timestamp,
+        entry_signal_timestamp=first_signal.timestamp,
     )
 
     # Snapshot the current portfolio state
@@ -861,6 +1027,8 @@ def test_open_second_position_rejected():
             signal=second_signal,
             execution_result=second_result,
             leverage=leverage,
+            entry_timestamp=second_signal.timestamp,
+            entry_signal_timestamp=second_signal.timestamp,
         )
 
     # The first position must remain untouched
@@ -909,6 +1077,8 @@ def test_long_position_rejected_when_stop_loss_is_above_entry_price():
             signal=signal,
             execution_result=execution_result,
             leverage=2.0,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     # Portfolio must remain unchanged
@@ -957,6 +1127,8 @@ def test_short_position_rejected_when_stop_loss_is_below_entry_price():
             signal=signal,
             execution_result=execution_result,
             leverage=2.0,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     assert portfolio.position is None
@@ -1006,6 +1178,8 @@ def test_long_position_rejected_when_take_profit_is_below_entry_price():
             signal=signal,
             execution_result=execution_result,
             leverage=2.0,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     assert portfolio.position is None
@@ -1055,6 +1229,8 @@ def test_short_position_rejected_when_take_profit_is_above_entry_price():
             signal=signal,
             execution_result=execution_result,
             leverage=2.0,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     assert portfolio.position is None
@@ -1102,6 +1278,8 @@ def test_long_position_rejected_when_stop_loss_equals_entry_price():
             signal=signal,
             execution_result=execution_result,
             leverage=2.0,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     assert portfolio.position is None
@@ -1149,6 +1327,8 @@ def test_short_position_rejected_when_stop_loss_equals_entry_price():
             signal=signal,
             execution_result=execution_result,
             leverage=2.0,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     assert portfolio.position is None
@@ -1198,6 +1378,8 @@ def test_long_position_rejected_when_take_profit_equals_entry_price():
             signal=signal,
             execution_result=execution_result,
             leverage=2.0,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     assert portfolio.position is None
@@ -1247,6 +1429,8 @@ def test_short_position_rejected_when_take_profit_equals_entry_price():
             signal=signal,
             execution_result=execution_result,
             leverage=2.0,
+            entry_timestamp=signal.timestamp,
+            entry_signal_timestamp=signal.timestamp,
         )
 
     assert portfolio.position is None
@@ -1292,6 +1476,8 @@ def test_close_position_with_invalid_timestamp_preserves_portfolio_state():
         signal=entry_signal,
         execution_result=entry_result,
         leverage=2.0,
+        entry_timestamp=entry_signal.timestamp,
+        entry_signal_timestamp=entry_signal.timestamp,
     )
 
     original_position = portfolio.position
@@ -1299,9 +1485,11 @@ def test_close_position_with_invalid_timestamp_preserves_portfolio_state():
     original_equity = portfolio.equity
     original_used_margin = portfolio.used_margin
     original_free_margin = portfolio.free_margin
+    original_unrealized_pnl = portfolio.unrealized_pnl
+    original_equity_curve_length = len(portfolio.equity_curve)
 
     exit_order = Order(
-        side=PositionSide.SHORT,
+        side=OrderSide.BUY,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -1315,14 +1503,25 @@ def test_close_position_with_invalid_timestamp_preserves_portfolio_state():
         portfolio.close_position(
             execution_result=exit_result,
             exit_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                mae=0.0,
+                mfe=0.0,
+            ),
         )
 
-    assert portfolio.position == original_position
+    assert portfolio.position is original_position
     assert portfolio.balance == pytest.approx(original_balance)
     assert portfolio.equity == pytest.approx(original_equity)
     assert portfolio.used_margin == pytest.approx(original_used_margin)
     assert portfolio.free_margin == pytest.approx(original_free_margin)
     assert len(portfolio.trades) == 0
+
+    assert portfolio.unrealized_pnl == pytest.approx(
+    original_unrealized_pnl
+    )
+    assert len(portfolio.equity_curve) == original_equity_curve_length
 
 
 def test_close_position_with_earlier_timestamp_preserves_portfolio_state():
@@ -1360,6 +1559,8 @@ def test_close_position_with_earlier_timestamp_preserves_portfolio_state():
         signal=entry_signal,
         execution_result=entry_result,
         leverage=2.0,
+        entry_timestamp=entry_signal.timestamp,
+        entry_signal_timestamp=entry_signal.timestamp,
     )
 
     original_position = portfolio.position
@@ -1367,9 +1568,11 @@ def test_close_position_with_earlier_timestamp_preserves_portfolio_state():
     original_equity = portfolio.equity
     original_used_margin = portfolio.used_margin
     original_free_margin = portfolio.free_margin
+    original_unrealized_pnl = portfolio.unrealized_pnl
+    original_equity_curve_length = len(portfolio.equity_curve)
 
     exit_order = Order(
-        side=PositionSide.SHORT,
+        side=OrderSide.BUY,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -1383,14 +1586,24 @@ def test_close_position_with_earlier_timestamp_preserves_portfolio_state():
         portfolio.close_position(
             execution_result=exit_result,
             exit_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                mae=0.0,
+                mfe=0.0,
+            ),
         )
 
-    assert portfolio.position == original_position
+    assert portfolio.position is original_position
     assert portfolio.balance == pytest.approx(original_balance)
     assert portfolio.equity == pytest.approx(original_equity)
     assert portfolio.used_margin == pytest.approx(original_used_margin)
     assert portfolio.free_margin == pytest.approx(original_free_margin)
     assert len(portfolio.trades) == 0
+    assert portfolio.unrealized_pnl == pytest.approx(
+    original_unrealized_pnl
+    )
+    assert len(portfolio.equity_curve) == original_equity_curve_length
 
 
 def test_close_position_rejected_when_exit_quantity_does_not_match():
@@ -1429,6 +1642,8 @@ def test_close_position_rejected_when_exit_quantity_does_not_match():
         signal=entry_signal,
         execution_result=entry_result,
         leverage=2.0,
+        entry_timestamp=entry_signal.timestamp,
+        entry_signal_timestamp=entry_signal.timestamp,
     )
 
     original_position = portfolio.position
@@ -1436,9 +1651,11 @@ def test_close_position_rejected_when_exit_quantity_does_not_match():
     original_equity = portfolio.equity
     original_used_margin = portfolio.used_margin
     original_free_margin = portfolio.free_margin
+    original_unrealized_pnl = portfolio.unrealized_pnl
+    original_equity_curve_length = len(portfolio.equity_curve)
 
     exit_order = Order(
-        side=PositionSide.SHORT,
+        side=OrderSide.BUY,
         order_type=OrderType.MARKET,
         quantity=exit_quantity,
     )
@@ -1452,14 +1669,24 @@ def test_close_position_rejected_when_exit_quantity_does_not_match():
         portfolio.close_position(
             execution_result=exit_result,
             exit_timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc),
-        )
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc),
+                mae=0.0,
+                mfe=0.0,
+            ),
+                    )
 
-    assert portfolio.position == original_position
+    assert portfolio.position is original_position
     assert portfolio.balance == pytest.approx(original_balance)
     assert portfolio.equity == pytest.approx(original_equity)
     assert portfolio.used_margin == pytest.approx(original_used_margin)
     assert portfolio.free_margin == pytest.approx(original_free_margin)
     assert len(portfolio.trades) == 0
+    assert portfolio.unrealized_pnl == pytest.approx(
+        original_unrealized_pnl
+    )
+    assert len(portfolio.equity_curve) == original_equity_curve_length
 
 
 def test_close_long_position_rejected_when_exit_order_has_wrong_side():
@@ -1497,6 +1724,8 @@ def test_close_long_position_rejected_when_exit_order_has_wrong_side():
         signal=entry_signal,
         execution_result=entry_result,
         leverage=2.0,
+        entry_timestamp=entry_signal.timestamp,
+        entry_signal_timestamp=entry_signal.timestamp,
     )
 
     original_position = portfolio.position
@@ -1504,10 +1733,12 @@ def test_close_long_position_rejected_when_exit_order_has_wrong_side():
     original_equity = portfolio.equity
     original_used_margin = portfolio.used_margin
     original_free_margin = portfolio.free_margin
+    original_unrealized_pnl = portfolio.unrealized_pnl
+    original_equity_curve_length = len(portfolio.equity_curve)
 
     # Incorrect side: LONG instead of SHORT
     exit_order = Order(
-        side=PositionSide.LONG,
+        side=OrderSide.BUY,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -1521,14 +1752,24 @@ def test_close_long_position_rejected_when_exit_order_has_wrong_side():
         portfolio.close_position(
             execution_result=exit_result,
             exit_timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc),
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc),
+                mae=0.0,
+                mfe=0.0,
+            ),
         )
 
-    assert portfolio.position == original_position
+    assert portfolio.position is original_position
     assert portfolio.balance == pytest.approx(original_balance)
     assert portfolio.equity == pytest.approx(original_equity)
     assert portfolio.used_margin == pytest.approx(original_used_margin)
     assert portfolio.free_margin == pytest.approx(original_free_margin)
     assert len(portfolio.trades) == 0
+    assert portfolio.unrealized_pnl == pytest.approx(
+    original_unrealized_pnl
+    )
+    assert len(portfolio.equity_curve) == original_equity_curve_length
 
 
 def test_close_short_position_rejected_when_exit_order_has_wrong_side():
@@ -1566,6 +1807,8 @@ def test_close_short_position_rejected_when_exit_order_has_wrong_side():
         signal=entry_signal,
         execution_result=entry_result,
         leverage=2.0,
+        entry_timestamp=entry_signal.timestamp,
+        entry_signal_timestamp=entry_signal.timestamp,
     )
 
     original_position = portfolio.position
@@ -1573,10 +1816,12 @@ def test_close_short_position_rejected_when_exit_order_has_wrong_side():
     original_equity = portfolio.equity
     original_used_margin = portfolio.used_margin
     original_free_margin = portfolio.free_margin
+    original_unrealized_pnl = portfolio.unrealized_pnl
+    original_equity_curve_length = len(portfolio.equity_curve)
 
     # Incorrect side: SHORT instead of LONG
     exit_order = Order(
-        side=PositionSide.SHORT,
+        side=OrderSide.SELL,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -1590,14 +1835,314 @@ def test_close_short_position_rejected_when_exit_order_has_wrong_side():
         portfolio.close_position(
             execution_result=exit_result,
             exit_timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc),
+            context=TradeCloseContext(
+                exit_reason=ExitReason.STRATEGY_SIGNAL,
+                exit_signal_timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc),
+                mae=0.0,
+                mfe=0.0,
+            ),
         )
 
-    assert portfolio.position == original_position
+    assert portfolio.position is original_position
     assert portfolio.balance == pytest.approx(original_balance)
     assert portfolio.equity == pytest.approx(original_equity)
     assert portfolio.used_margin == pytest.approx(original_used_margin)
     assert portfolio.free_margin == pytest.approx(original_free_margin)
     assert len(portfolio.trades) == 0
+    assert portfolio.unrealized_pnl == pytest.approx(
+    original_unrealized_pnl
+    )
+    assert len(portfolio.equity_curve) == original_equity_curve_length
 
+
+def test_close_long_position_and_realize_loss():
+
+    initial_balance = 10_000.0
+    commission_rate = 0.001
+    entry_price = 100.0
+    exit_price = 90.0
+    quantity = 10.0
+    leverage = 2.0
+
+    portfolio = Portfolio(initial_balance=initial_balance)
+
+    simulator = ExecutionSimulator(
+        commission_rate=commission_rate,
+        slippage_rate=0.0,
+    )
+
+    entry_timestamp = datetime(
+        2026, 1, 1, tzinfo=timezone.utc
+    )
+
+    exit_timestamp = datetime(
+        2026, 1, 1, 1, tzinfo=timezone.utc
+    )
+
+    entry_signal = Signal(
+        signal_type=SignalType.ENTRY,
+        side=PositionSide.LONG,
+        timestamp=entry_timestamp,
+        price=entry_price,
+        stop_loss=95.0,
+    )
+
+    # Open LONG position
+    entry_order = OrderFactory.create(
+        signal=entry_signal,
+        quantity=quantity,
+    )
+
+    entry_result = simulator.execute(
+        order=entry_order,
+        market_price=entry_price,
+    )
+
+    portfolio.open_position(
+        signal=entry_signal,
+        execution_result=entry_result,
+        leverage=leverage,
+        entry_timestamp=entry_timestamp,
+        entry_signal_timestamp=entry_timestamp,
+    )
+
+    # Close LONG position at a loss
+    exit_order = Order(
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        quantity=quantity,
+    )
+
+    exit_result = simulator.execute(
+        order=exit_order,
+        market_price=exit_price,
+    )
+
+    trade = portfolio.close_position(
+        execution_result=exit_result,
+        exit_timestamp=exit_timestamp,
+        context=TradeCloseContext(
+            exit_reason=ExitReason.STRATEGY_SIGNAL,
+            exit_signal_timestamp=exit_timestamp,
+            mae=(entry_price - exit_price) * quantity,
+            mfe=0.0,
+        ),
+    )
+
+    # Expected values
+    entry_commission = (
+        entry_price * quantity * commission_rate
+    )
+
+    exit_commission = (
+        exit_price * quantity * commission_rate
+    )
+
+    gross_pnl = (
+        exit_price - entry_price
+    ) * quantity
+
+    expected_final_balance = (
+        initial_balance
+        - entry_commission
+        + gross_pnl
+        - exit_commission
+    )
+
+    expected_net_pnl = (
+        gross_pnl
+        - entry_commission
+        - exit_commission
+    )
+
+    # Verify realized loss
+    assert gross_pnl == pytest.approx(-100.0)
+    assert expected_net_pnl == pytest.approx(-101.9)
+
+    # Verify portfolio state
+    assert portfolio.position is None
+    assert portfolio.balance == pytest.approx(
+        expected_final_balance
+    )
+    assert portfolio.equity == pytest.approx(
+        expected_final_balance
+    )
+    assert portfolio.unrealized_pnl == pytest.approx(0.0)
+    assert portfolio.used_margin == pytest.approx(0.0)
+    assert portfolio.free_margin == pytest.approx(
+        expected_final_balance
+    )
+
+    # Verify completed trade
+    assert len(portfolio.trades) == 1
+    assert trade is portfolio.trades[0]
+
+    assert trade.side == PositionSide.LONG
+    assert trade.quantity == pytest.approx(quantity)
+
+    assert trade.entry_price == pytest.approx(entry_price)
+    assert trade.exit_price == pytest.approx(exit_price)
+
+    assert trade.entry_timestamp == entry_timestamp
+    assert trade.exit_timestamp == exit_timestamp
+
+    assert trade.gross_pnl == pytest.approx(gross_pnl)
+    assert trade.entry_commission == pytest.approx(
+        entry_commission
+    )
+    assert trade.exit_commission == pytest.approx(
+        exit_commission
+    )
+    assert trade.net_pnl == pytest.approx(expected_net_pnl)
+
+    assert trade.leverage == pytest.approx(leverage)
+    assert trade.margin == pytest.approx(
+        quantity * entry_price / leverage
+    )
+
+
+def test_close_short_position_and_realize_loss():
+
+    initial_balance = 10_000.0
+    commission_rate = 0.001
+    entry_price = 100.0
+    exit_price = 110.0
+    quantity = 10.0
+    leverage = 2.0
+
+    portfolio = Portfolio(initial_balance=initial_balance)
+
+    simulator = ExecutionSimulator(
+        commission_rate=commission_rate,
+        slippage_rate=0.0,
+    )
+
+    entry_timestamp = datetime(
+        2026, 1, 1, tzinfo=timezone.utc
+    )
+
+    exit_timestamp = datetime(
+        2026, 1, 1, 1, tzinfo=timezone.utc
+    )
+
+    entry_signal = Signal(
+        signal_type=SignalType.ENTRY,
+        side=PositionSide.SHORT,
+        timestamp=entry_timestamp,
+        price=entry_price,
+        stop_loss=105.0,
+    )
+
+    # Open SHORT position
+    entry_order = OrderFactory.create(
+        signal=entry_signal,
+        quantity=quantity,
+    )
+
+    entry_result = simulator.execute(
+        order=entry_order,
+        market_price=entry_price,
+    )
+
+    portfolio.open_position(
+        signal=entry_signal,
+        execution_result=entry_result,
+        leverage=leverage,
+        entry_timestamp=entry_timestamp,
+        entry_signal_timestamp=entry_timestamp,
+    )
+
+    # Close SHORT position at a loss
+    exit_order = Order(
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=quantity,
+    )
+
+    exit_result = simulator.execute(
+        order=exit_order,
+        market_price=exit_price,
+    )
+
+    trade = portfolio.close_position(
+        execution_result=exit_result,
+        exit_timestamp=exit_timestamp,
+        context=TradeCloseContext(
+            exit_reason=ExitReason.STRATEGY_SIGNAL,
+            exit_signal_timestamp=exit_timestamp,
+            mae=(exit_price - entry_price) * quantity,
+            mfe=0.0,
+        ),
+    )
+    # Expected values
+    entry_commission = (
+        entry_price * quantity * commission_rate
+    )
+
+    exit_commission = (
+        exit_price * quantity * commission_rate
+    )
+
+    gross_pnl = (
+        entry_price - exit_price
+    ) * quantity
+
+    expected_final_balance = (
+        initial_balance
+        - entry_commission
+        + gross_pnl
+        - exit_commission
+    )
+
+    expected_net_pnl = (
+        gross_pnl
+        - entry_commission
+        - exit_commission
+    )
+
+    # Verify realized loss
+    assert gross_pnl == pytest.approx(-100.0)
+    assert expected_net_pnl == pytest.approx(-102.1)
+
+    # Verify portfolio state
+    assert portfolio.position is None
+    assert portfolio.balance == pytest.approx(
+        expected_final_balance
+    )
+    assert portfolio.equity == pytest.approx(
+        expected_final_balance
+    )
+    assert portfolio.unrealized_pnl == pytest.approx(0.0)
+    assert portfolio.used_margin == pytest.approx(0.0)
+    assert portfolio.free_margin == pytest.approx(
+        expected_final_balance
+    )
+
+    # Verify completed trade
+    assert len(portfolio.trades) == 1
+    assert trade is portfolio.trades[0]
+
+    assert trade.side == PositionSide.SHORT
+    assert trade.quantity == pytest.approx(quantity)
+
+    assert trade.entry_price == pytest.approx(entry_price)
+    assert trade.exit_price == pytest.approx(exit_price)
+
+    assert trade.entry_timestamp == entry_timestamp
+    assert trade.exit_timestamp == exit_timestamp
+
+    assert trade.gross_pnl == pytest.approx(gross_pnl)
+    assert trade.entry_commission == pytest.approx(
+        entry_commission
+    )
+    assert trade.exit_commission == pytest.approx(
+        exit_commission
+    )
+    assert trade.net_pnl == pytest.approx(expected_net_pnl)
+
+    assert trade.leverage == pytest.approx(leverage)
+    assert trade.margin == pytest.approx(
+        quantity * entry_price / leverage
+    )
 
 

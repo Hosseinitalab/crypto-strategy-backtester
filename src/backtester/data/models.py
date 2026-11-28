@@ -44,3 +44,28 @@ class Bar:
 
         if self.low > min(self.open, self.close, self.high):
             raise ValueError("low is inconsistent with OHLC values")
+
+
+@dataclass(frozen=True)
+class MarketDataInfo:
+
+    symbol: str
+    exchange: str
+    timeframe: str
+
+    def __post_init__(self) -> None:
+
+        string_fields = {
+            "symbol": self.symbol,
+            "exchange": self.exchange,
+            "timeframe": self.timeframe,
+        }
+
+        for field_name, value in string_fields.items():
+
+            if not isinstance(value, str):
+                raise TypeError(f"{field_name} must be a string")
+
+            if not value.strip():
+                raise ValueError(f"{field_name} cannot be empty")
+

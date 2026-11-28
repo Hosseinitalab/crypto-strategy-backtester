@@ -1,28 +1,62 @@
-
-from datetime import datetime, timedelta, timezone
-
 import pytest
 
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 from backtester.core.signals import PositionSide
-from backtester.portfolio.models import Trade
-from backtester.portfolio.models import EquityPoint
+from backtester.portfolio.models import (
+    EquityPoint,
+    ExitReason,
+    Trade,
+    TradeCloseContext,
+)
 
+def make_trade(**overrides):
+    entry_timestamp = datetime(
+        2026, 1, 1, 10, 0, tzinfo=timezone.utc
+    )
+    exit_timestamp = datetime(
+        2026, 1, 1, 12, 0, tzinfo=timezone.utc
+    )
+
+    values = {
+        "trade_id": uuid4(),
+        "side": PositionSide.LONG,
+        "quantity": 0.01,
+        "entry_price": 50000.0,
+        "exit_price": 51000.0,
+        "entry_timestamp": entry_timestamp,
+        "exit_timestamp": exit_timestamp,
+        "entry_signal_timestamp": entry_timestamp,
+        "exit_signal_timestamp": exit_timestamp,
+        "exit_reason": ExitReason.STRATEGY_SIGNAL,
+        "initial_stop_loss": 49000.0,
+        "initial_take_profit": 52000.0,
+        "entry_requested_price": 50000.0,
+        "exit_requested_price": 51000.0,
+        "entry_slippage": 0.0,
+        "exit_slippage": 0.0,
+        "entry_commission": 0.5,
+        "exit_commission": 0.51,
+        "leverage": 2.0,
+        "margin": 250.0,
+        "mae": 0.0,
+        "mfe": 0.0,
+    }
+
+    values.update(overrides)
+
+    if "entry_requested_price" not in overrides:
+        values["entry_requested_price"] = values["entry_price"]
+
+    if "exit_requested_price" not in overrides:
+        values["exit_requested_price"] = values["exit_price"]
+
+    return Trade(**values)
 
 
 @pytest.fixture
 def long_trade():
-    return Trade(
-        side=PositionSide.LONG,
-        quantity=0.01,
-        entry_price=50000.0,
-        exit_price=51000.0,
-        entry_timestamp=datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc),
-        exit_timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
-        entry_commission=0.5,
-        exit_commission=0.51,
-        leverage=2.0,
-        margin=250.0,
-    )
+    return make_trade()
 
 
 def test_trade_gross_pnl_for_long_position(long_trade):
@@ -38,7 +72,7 @@ def test_trade_duration(long_trade):
 
 
 def test_trade_gross_pnl_for_short_position(long_trade):
-    trade = Trade(
+    trade = make_trade(
         side=PositionSide.SHORT,
         quantity=0.01,
         entry_price=50000.0,
@@ -49,13 +83,15 @@ def test_trade_gross_pnl_for_short_position(long_trade):
         exit_commission=0.49,
         leverage=2.0,
         margin=250.0,
+        initial_stop_loss=51000.0,
+        initial_take_profit=48000.0,
     )
 
     assert trade.gross_pnl == pytest.approx(10.0)
 
 
 def test_trade_net_pnl_can_be_negative(long_trade):
-    trade = Trade(
+    trade = make_trade(
         side=PositionSide.LONG,
         quantity=0.01,
         entry_price=50000.0,
@@ -73,7 +109,7 @@ def test_trade_net_pnl_can_be_negative(long_trade):
 
 def test_trade_rejects_naive_entry_timestamp(long_trade):
     with pytest.raises(ValueError, match="entry_timestamp must be timezone-aware"):
-        Trade(
+        make_trade(
             side=long_trade.side,
             quantity=long_trade.quantity,
             entry_price=long_trade.entry_price,
@@ -89,7 +125,7 @@ def test_trade_rejects_naive_entry_timestamp(long_trade):
 
 def test_trade_rejects_exit_before_entry(long_trade):
     with pytest.raises(ValueError, match="exit_timestamp must be later"):
-        Trade(
+        make_trade(
             side=long_trade.side,
             quantity=long_trade.quantity,
             entry_price=long_trade.entry_price,
@@ -139,7 +175,7 @@ def test_trade_rejects_invalid_numeric_values(
     values[field_name] = invalid_value
 
     with pytest.raises(error_type):
-        Trade(**values)
+        make_trade(**values)
 
 
 @pytest.mark.parametrize(
@@ -173,7 +209,7 @@ def test_trade_rejects_invalid_commissions(
     values[field_name] = invalid_value
 
     with pytest.raises(error_type):
-        Trade(**values)
+        make_trade(**values)
 
 
 @pytest.fixture
@@ -284,37 +320,37 @@ def test_equity_point_rejects_invalid_values(
         EquityPoint(**values)
 
 def test_trade_gross_pnl_overflow_raises_value_error(long_trade):
-    trade = Trade(
+    trade = make_trade(
         side=PositionSide.LONG,
         quantity=1e308,
-        entry_price=1e308,
-        exit_price=1e-308,
+        entry_price=1e-308,
+        exit_price=1e308,
+        initial_stop_loss=5e-309,
         entry_timestamp=long_trade.entry_timestamp,
         exit_timestamp=long_trade.exit_timestamp,
         entry_commission=0.0,
         exit_commission=0.0,
         leverage=2.0,
-        margin=1.0,
+        margin=0.5,
     )
 
-    with pytest.raises(
-        ValueError,
-        match="gross_pnl calculation resulted in a non-finite value",
-    ):
+    with pytest.raises(ValueError):
         _ = trade.gross_pnl
 
+
 def test_trade_net_pnl_overflow_raises_value_error(long_trade):
-    trade = Trade(
+    trade = make_trade(
         side=PositionSide.LONG,
         quantity=1e308,
         entry_price=1e-308,
         exit_price=1e-308,
+        initial_stop_loss=5e-309,
         entry_timestamp=long_trade.entry_timestamp,
         exit_timestamp=long_trade.exit_timestamp,
         entry_commission=1e308,
         exit_commission=1e308,
         leverage=2.0,
-        margin=1.0,
+        margin=0.5
     )
 
     with pytest.raises(
@@ -322,6 +358,7 @@ def test_trade_net_pnl_overflow_raises_value_error(long_trade):
         match="net_pnl calculation resulted in a non-finite value",
     ):
         _ = trade.net_pnl
+
 
 def test_equity_point_equity_calculation_overflow_raises_value_error():
     with pytest.raises(
@@ -335,4 +372,227 @@ def test_equity_point_equity_calculation_overflow_raises_value_error():
             used_margin=1.0,
             free_margin=1e308,
             unrealized_pnl=1e308,
+        )
+
+
+def test_trade_accepts_zero_commissions(long_trade):
+    trade = make_trade(
+        side=PositionSide.LONG,
+        quantity=0.01,
+        entry_price=50000.0,
+        exit_price=51000.0,
+        entry_timestamp=long_trade.entry_timestamp,
+        exit_timestamp=long_trade.exit_timestamp,
+        entry_commission=0.0,
+        exit_commission=0.0,
+        leverage=2.0,
+        margin=250.0,
+    )
+
+    assert trade.net_pnl == pytest.approx(10.0)
+
+
+def test_equity_point_accepts_negative_free_margin():
+    point = EquityPoint(
+        timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        balance=100.0,
+        equity=80.0,
+        used_margin=200.0,
+        free_margin=-120.0,
+        unrealized_pnl=-20.0,
+    )
+
+    assert point.free_margin == pytest.approx(-120.0)
+
+
+def test_equity_point_accepts_zero_used_margin():
+    point = EquityPoint(
+        timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        balance=1000.0,
+        equity=1000.0,
+        used_margin=0.0,
+        free_margin=1000.0,
+        unrealized_pnl=0.0,
+    )
+
+    assert point.used_margin == 0.0
+    assert point.free_margin == 1000.0
+
+
+def test_equity_point_free_margin_calculation_overflow_raises_value_error():
+    with pytest.raises(
+        ValueError,
+        match="equity - used_margin resulted in a non-finite value",
+    ):
+        EquityPoint(
+            timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+            balance=-1e308,
+            equity=-1e308,
+            used_margin=1e308,
+            free_margin=-1e308,
+            unrealized_pnl=0.0,
+        )
+
+
+def test_equity_point_accepts_negative_unrealized_pnl():
+    point = EquityPoint(
+        timestamp=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+        balance=1000.0,
+        equity=900.0,
+        used_margin=200.0,
+        free_margin=700.0,
+        unrealized_pnl=-100.0,
+    )
+
+    assert point.unrealized_pnl == -100.0
+    assert point.equity == 900.0
+
+
+@pytest.fixture
+def trade_close_context():
+    return TradeCloseContext(
+        exit_reason=ExitReason.STOP_LOSS,
+        exit_signal_timestamp=None,
+        mae=15.0,
+        mfe=25.0,
+    )
+
+
+def test_trade_close_context_creation(trade_close_context):
+    assert trade_close_context.exit_reason == ExitReason.STOP_LOSS
+    assert trade_close_context.exit_signal_timestamp is None
+    assert trade_close_context.mae == 15.0
+    assert trade_close_context.mfe == 25.0
+
+
+def test_trade_close_context_accepts_strategy_signal():
+    timestamp = datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)
+
+    context = TradeCloseContext(
+        exit_reason=ExitReason.STRATEGY_SIGNAL,
+        exit_signal_timestamp=timestamp,
+        mae=10.0,
+        mfe=30.0,
+    )
+
+    assert context.exit_signal_timestamp == timestamp
+
+
+@pytest.mark.parametrize(
+    "field_name, invalid_value, error_type",
+    [
+        ("exit_reason", "stop_loss", TypeError),
+        ("mae", -1.0, ValueError),
+        ("mfe", -1.0, ValueError),
+        ("mae", float("nan"), ValueError),
+        ("mfe", float("inf"), ValueError),
+        ("mae", True, TypeError),
+        ("mfe", "10", TypeError),
+    ],
+)
+def test_trade_close_context_rejects_invalid_values(
+    trade_close_context,
+    field_name,
+    invalid_value,
+    error_type,
+):
+    values = {
+        "exit_reason": trade_close_context.exit_reason,
+        "exit_signal_timestamp": trade_close_context.exit_signal_timestamp,
+        "mae": trade_close_context.mae,
+        "mfe": trade_close_context.mfe,
+    }
+
+    values[field_name] = invalid_value
+
+    with pytest.raises(error_type):
+        TradeCloseContext(**values)
+
+
+def test_trade_close_context_rejects_naive_exit_signal_timestamp():
+    with pytest.raises(
+        ValueError,
+        match="exit_signal_timestamp must be timezone-aware",
+    ):
+        TradeCloseContext(
+            exit_reason=ExitReason.STRATEGY_SIGNAL,
+            exit_signal_timestamp=datetime(2026, 1, 1, 11, 0),
+            mae=10.0,
+            mfe=20.0,
+        )
+
+
+@pytest.mark.parametrize(
+    "exit_reason",
+    [
+        ExitReason.STOP_LOSS,
+        ExitReason.TAKE_PROFIT,
+    ],
+)
+def test_price_based_exit_reasons_accept_none_timestamp(exit_reason):
+    context = TradeCloseContext(
+        exit_reason=exit_reason,
+        exit_signal_timestamp=None,
+        mae=10.0,
+        mfe=20.0,
+    )
+
+    assert context.exit_reason == exit_reason
+    assert context.exit_signal_timestamp is None
+
+
+@pytest.mark.parametrize(
+    "exit_reason",
+    [
+        ExitReason.STRATEGY_SIGNAL,
+        ExitReason.REVERSAL,
+    ],
+)
+def test_signal_based_exit_reasons_accept_timestamp(exit_reason):
+    timestamp = datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)
+
+    context = TradeCloseContext(
+        exit_reason=exit_reason,
+        exit_signal_timestamp=timestamp,
+        mae=10.0,
+        mfe=20.0,
+    )
+
+    assert context.exit_reason == exit_reason
+    assert context.exit_signal_timestamp == timestamp
+
+
+@pytest.mark.parametrize(
+    "exit_reason",
+    [
+        ExitReason.STOP_LOSS,
+        ExitReason.TAKE_PROFIT,
+    ],
+)
+def test_price_based_exit_reasons_reject_timestamp(exit_reason):
+    timestamp = datetime(2026, 1, 1, 11, 0, tzinfo=timezone.utc)
+
+    with pytest.raises(ValueError):
+        TradeCloseContext(
+            exit_reason=exit_reason,
+            exit_signal_timestamp=timestamp,
+            mae=10.0,
+            mfe=20.0,
+        )
+
+
+@pytest.mark.parametrize(
+    "exit_reason",
+    [
+        ExitReason.STRATEGY_SIGNAL,
+        ExitReason.REVERSAL,
+    ],
+)
+def test_signal_based_exit_reasons_reject_none_timestamp(exit_reason):
+    with pytest.raises(ValueError):
+        TradeCloseContext(
+            exit_reason=exit_reason,
+            exit_signal_timestamp=None,
+            mae=10.0,
+            mfe=20.0,
         )

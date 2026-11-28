@@ -136,6 +136,15 @@ class IndicatorEngine:
         del self._indicators[name]
         del self._outputs[name]
 
+    @property
+    def configurations(self) -> FrozenMapping[str, object]:
+        return FrozenMapping(
+            tuple(
+                (name, indicator.parameters)
+                for name, indicator in self._indicators.items()
+            )
+        )
+
     def get(self, name: str):
         if name not in self._outputs:
             raise KeyError(f"indicator '{name}' is not registered")

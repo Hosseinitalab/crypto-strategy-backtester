@@ -2,37 +2,35 @@
 from math import isfinite
 from numbers import Real
 
+from backtester.portfolio.base import BasePositionSizer
 
-class PositionSizer:
+
+def _is_finite(value: Real) -> bool:
+    """Return whether a real number is finite, handling float conversion overflow."""
+    try:
+        return isfinite(value)
+    except OverflowError:
+        return False
+
+
+class RiskBasedPositionSizer(BasePositionSizer):
     """Calculate position quantity based on risk management rules."""
 
-    @staticmethod
     def calculate_quantity(
+        self,
         equity: float,
         risk_percentage: float,
         entry_price: float,
         stop_loss: float,
         commission_rate: float,
     ) -> float:
-
         """
         Calculate position quantity based on a fixed risk percentage.
 
         The calculation includes estimated entry and exit commissions,
         but does not account for slippage or margin requirements.
-
-        Args:
-            equity: Current account equity.
-            risk_percentage: Fraction of equity allocated to trade risk.
-            entry_price: Expected executed entry price.
-            stop_loss: Stop-loss price.
-            commission_rate: Commission rate applied to both entry and exit.
-
-        Returns:
-            Position quantity required to keep estimated loss within
-            the specified risk amount, assuming execution at the stop-loss price.
         """
-        
+
         values = {
             "equity": equity,
             "risk_percentage": risk_percentage,
@@ -43,22 +41,18 @@ class PositionSizer:
 
         for field_name, value in values.items():
             if isinstance(value, bool) or not isinstance(value, Real):
-                raise TypeError(
-                    f"{field_name} must be a real number"
-                )
+                raise TypeError(f"{field_name} must be a real number")
 
-            if not isfinite(value):
+            if not _is_finite(value):
                 raise ValueError(
-                    f"{field_name} must be finite"
+                    f"{field_name} must be finite and representable as a float"
                 )
 
         if equity <= 0:
             raise ValueError("equity must be greater than zero")
 
         if not 0 < risk_percentage < 1:
-            raise ValueError(
-                "risk_percentage must be between 0 and 1"
-            )
+            raise ValueError("risk_percentage must be between 0 and 1")
 
         if entry_price <= 0:
             raise ValueError("entry_price must be greater than zero")
@@ -67,14 +61,10 @@ class PositionSizer:
             raise ValueError("stop_loss must be greater than zero")
 
         if stop_loss == entry_price:
-            raise ValueError(
-                "stop_loss must differ from entry_price"
-            )
+            raise ValueError("stop_loss must differ from entry_price")
 
         if not 0 <= commission_rate < 1:
-            raise ValueError(
-                "commission_rate must be between 0 and 1"
-            )
+            raise ValueError("commission_rate must be between 0 and 1")
 
         try:
             risk_amount = equity * risk_percentage
@@ -103,9 +93,14 @@ class PositionSizer:
                 risk_per_unit,
             )
 
-            if not all(isfinite(value) for value in intermediate_values):
+            if not all(_is_finite(value) for value in intermediate_values):
                 raise ValueError(
                     "Position sizing calculation resulted in overflow"
+                )
+
+            if risk_per_unit <= 0:
+                raise ValueError(
+                    "Calculated risk per unit must be greater than zero"
                 )
 
             quantity = risk_amount / risk_per_unit
@@ -115,7 +110,7 @@ class PositionSizer:
                 "Position sizing calculation resulted in overflow"
             ) from exc
 
-        if not isfinite(quantity) or quantity <= 0:
+        if not _is_finite(quantity) or quantity <= 0:
             raise ValueError(
                 "Calculated quantity must be finite and greater than zero"
             )

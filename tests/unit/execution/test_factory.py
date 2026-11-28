@@ -5,7 +5,11 @@ import pytest
 
 from backtester.core.signals import Signal, SignalType, PositionSide
 from backtester.execution.factory import OrderFactory
-from backtester.execution.models import Order, OrderType
+from backtester.execution.models import (
+    Order,
+    OrderSide,
+    OrderType,
+)
 
 
 @pytest.fixture
@@ -14,14 +18,20 @@ def timestamp():
 
 
 @pytest.mark.parametrize(
-    "side",
-    [PositionSide.LONG, PositionSide.SHORT],
+    ("position_side", "expected_order_side"),
+    [
+        (PositionSide.LONG, OrderSide.BUY),
+        (PositionSide.SHORT, OrderSide.SELL),
+    ],
 )
-def test_create_entry_order(timestamp, side):
-
+def test_create_entry_order(
+    timestamp,
+    position_side,
+    expected_order_side,
+):
     signal = Signal(
         signal_type=SignalType.ENTRY,
-        side=side,
+        side=position_side,
         timestamp=timestamp,
         price=100.0,
     )
@@ -32,13 +42,12 @@ def test_create_entry_order(timestamp, side):
     )
 
     assert isinstance(order, Order)
-    assert order.side == side
+    assert order.side == expected_order_side
     assert order.order_type == OrderType.MARKET
     assert order.quantity == 2.0
 
 
 def test_exit_signal_cannot_create_order(timestamp):
-
     signal = Signal(
         signal_type=SignalType.EXIT,
         side=PositionSide.LONG,
@@ -51,7 +60,6 @@ def test_exit_signal_cannot_create_order(timestamp):
 
 
 def test_invalid_signal_type():
-
     with pytest.raises(TypeError):
         OrderFactory.create(
             signal="invalid",
@@ -61,10 +69,9 @@ def test_invalid_signal_type():
 
 @pytest.mark.parametrize(
     "quantity",
-    [0, -1, float("inf"), float("nan")],
+    [0, -1, float("inf"), float("-inf"), float("nan")],
 )
 def test_invalid_quantity(timestamp, quantity):
-
     signal = Signal(
         signal_type=SignalType.ENTRY,
         side=PositionSide.LONG,
@@ -79,8 +86,11 @@ def test_invalid_quantity(timestamp, quantity):
         )
 
 
-def test_non_numeric_quantity(timestamp):
-
+@pytest.mark.parametrize(
+    "quantity",
+    [True, "2", None],
+)
+def test_non_numeric_quantity(timestamp, quantity):
     signal = Signal(
         signal_type=SignalType.ENTRY,
         side=PositionSide.LONG,
@@ -91,5 +101,5 @@ def test_non_numeric_quantity(timestamp):
     with pytest.raises(TypeError):
         OrderFactory.create(
             signal=signal,
-            quantity="2",
+            quantity=quantity,
         )
