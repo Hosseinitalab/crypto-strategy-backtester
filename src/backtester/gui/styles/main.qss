@@ -1,0 +1,159 @@
+
+/* Sidebar */
+
+QListWidget {
+    background-color: #1E1E2E;
+    color: #CDD6F4;
+    border: none;
+    padding: 10px;
+    font-size: 14px;
+    outline: none;
+}
+
+QListWidget::item {
+    padding: 12px;
+    margin: 4px 0;
+    border-radius: 6px;
+}
+
+QListWidget::item:hover {
+    background-color: #313244;
+}
+
+QListWidget::item:selected {
+    background-color: #45475A;
+    color: #FFFFFF;
+}
+
+
+/* Main Content */
+
+QMainWindow {
+    background-color: #181825;
+}
+
+QLabel#contentTitle {
+    color: #CDD6F4;
+    font-size: 24px;
+    font-weight: bold;
+    padding: 15px;
+}
+
+
+/* Dashboard */
+
+QLabel#pageTitle {
+    color: #CDD6F4;
+    font-size: 22px;
+    font-weight: bold;
+    padding: 10px 0;
+}
+
+QLabel#statCard {
+    background-color: #313244;
+    color: #CDD6F4;
+    font-size: 16px;
+    font-weight: bold;
+    padding: 20px;
+    border-radius: 10px;
+}
+
+/* Results Page */
+
+QGroupBox#resultsGroupBox {
+    color: #1E1E2E;
+    font-size: 15px;
+    font-weight: bold;
+    border: 1px solid #BAC2DE;
+    border-radius: 8px;
+    margin-top: 12px;
+    padding: 15px 10px 10px 10px;
+}
+
+QGroupBox#resultsGroupBox::title {
+    subcontrol-origin: margin;
+    left: 12px;
+    padding: 0 6px;
+    color: #1E1E2E;
+}
+
+QGroupBox#resultsGroupBox QLabel {
+    color: #313244;
+    font-size: 13px;
+    font-weight: normal;
+    padding: 4px;
+}
+
+
+/* Backtesting Page */
+
+QGroupBox {
+    color: #1E1E2E;
+    font-size: 14px;
+    font-weight: bold;
+}
+
+
+/* Scrollbars */
+
+QScrollBar:vertical {
+    background-color: #181825;
+    width: 14px;
+    margin: 0;
+    border: none;
+}
+
+QScrollBar::handle:vertical {
+    background-color: #585B70;
+    min-height: 35px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background-color: #7F849C;
+}
+
+QScrollBar::add-line:vertical,
+QScrollBar::sub-line:vertical {
+    height: 0;
+}
+
+QScrollBar::add-page:vertical,
+QScrollBar::sub-page:vertical {
+    background: none;
+}
+
+
+/* Results Tabs */
+
+QTabWidget::pane {
+    background-color: #1E1E2E;
+    border: 1px solid #45475A;
+    border-radius: 6px;
+    top: -1px;
+}
+
+QTabBar::tab {
+    background-color: #313244;
+    color: #CDD6F4;
+    padding: 7px 16px;
+    margin-right: 3px;
+    min-width: 70px;
+    border: 1px solid #45475A;
+    border-bottom: none;
+    border-top-left-radius: 5px;
+    border-top-right-radius: 5px;
+    font-size: 12px;
+    font-weight: bold;
+}
+
+QTabBar::tab:selected {
+    background-color: #45475A;
+    color: #FFFFFF;
+    border-bottom: 2px solid #89B4FA;
+}
+
+QTabBar::tab:hover:!selected {
+    background-color: #585B70;
+    color: #FFFFFF;
+}

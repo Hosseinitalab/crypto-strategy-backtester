@@ -20,6 +20,15 @@ from backtester.analytics.models import (
     OpenPositionMetrics,
 )
 
+from backtester.data.models import MarketDataRequest
+from backtester.application.models import BacktestConfiguration
+from backtester.application.strategy_config import (
+    MovingAverageCrossoverConfig,
+)
+from backtester.application.stop_loss_config import (
+    FixedPercentageStopLossConfig,
+)
+
 
 @pytest.fixture
 def valid_trade():
@@ -74,13 +83,11 @@ def valid_market_data():
         timeframe="1h",
     )
 
-
 @pytest.fixture
 def valid_backtest_config():
     return BacktestConfig(
         group_id="BTCUSDT_1h",
     )
-
 
 @pytest.fixture
 def valid_backtest_metadata(valid_market_data, valid_backtest_config):
@@ -99,7 +106,6 @@ def valid_backtest_metadata(valid_market_data, valid_backtest_config):
         data_end_time=datetime(2026, 1, 2, tzinfo=timezone.utc),
     )
 
-
 @pytest.fixture
 def valid_backtest_result(
     valid_trade,
@@ -117,7 +123,6 @@ def valid_backtest_result(
         final_position=None,
         final_price=100.0,
     )
-
 
 @pytest.fixture
 def valid_analytics_result():
@@ -166,4 +171,3 @@ def valid_analytics_result():
             return_percentage=None,
         ),
     )
-

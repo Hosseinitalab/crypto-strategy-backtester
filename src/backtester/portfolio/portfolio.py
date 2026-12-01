@@ -208,6 +208,7 @@ class Portfolio:
         )
 
         if new_free_margin < 0:
+            
             raise InvalidStateError(
                 "Insufficient free margin to open the position"
             )

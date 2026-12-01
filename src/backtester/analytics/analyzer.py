@@ -52,3 +52,4 @@ class AnalyticsAnalyzer:
             trades=trade_metrics,
             open_position=open_position_metrics,
         )
+    

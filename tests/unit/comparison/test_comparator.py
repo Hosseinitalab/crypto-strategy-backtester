@@ -9,10 +9,12 @@ from backtester.comparison.comparator import StrategyComparator
 from backtester.comparison.models import RankingMetric
 
 
+
 @pytest.fixture
 def comparison_results(
     valid_backtest_result,
     valid_analytics_result,
+    valid_backtest_configuration,
 ):
     results = []
 
@@ -79,6 +81,7 @@ def comparison_results(
             BacktestRunResult(
                 backtest=backtest,
                 analytics=analytics,
+                configuration=valid_backtest_configuration,
             )
         )
 
@@ -175,7 +178,6 @@ class TestStrategyComparator:
         ]
 
         assert ranked_names == expected_order
-
 
     def test_none_values_are_ranked_last(self, comparison_results):
         comparator = StrategyComparator()

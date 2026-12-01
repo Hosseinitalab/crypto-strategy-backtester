@@ -87,7 +87,11 @@ class BacktestingEngine:
         self._position_highest_price: float | None = None
         self._position_lowest_price: float | None = None
 
-    def run(self, bars: Iterable[Bar]) -> BacktestResult:
+    def run(
+        self,
+        bars: Iterable[Bar],
+        cancel_event=None,
+    ) -> BacktestResult:
         if self._has_run:
             raise InvalidStateError(
                 "BacktestingEngine has already been run"
@@ -116,6 +120,10 @@ class BacktestingEngine:
         last_bar = first_bar
 
         for bar in chain((first_bar,), validated_bars):
+
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Backtest cancelled by user.")
+
             last_bar = bar
 
             self._process_pending_order(
@@ -263,19 +271,17 @@ class BacktestingEngine:
 
             if previous_timestamp is not None:
 
-                expected_timestamp = (
-                    previous_timestamp + self._config.bar_duration
-                )
+                elapsed = bar.timestamp - previous_timestamp
 
-                if bar.timestamp <= previous_timestamp:
+                if elapsed <= timedelta(0):
                     raise DataSequenceError(
                         "Bar timestamps must be strictly increasing"
                     )
 
-                if bar.timestamp != expected_timestamp:
+                if elapsed != self._config.bar_duration:
                     raise DataSequenceError(
-                        "Bar timestamps must follow the configured "
-                        "bar_duration without gaps"
+                        "Bar timestamps must be consecutive without gaps "
+                        "according to the configured bar_duration"
                     )
 
             previous_timestamp = bar.timestamp
@@ -347,16 +353,40 @@ class BacktestingEngine:
             stop_loss=stop_loss,
         )
 
-        # Calculate position quantity.
-        quantity = self._position_sizer.calculate_quantity(
-            equity=self._portfolio.equity,
+        # Calculate position quantity based on risk.
+        equity = self._portfolio.equity
+
+        risk_based_quantity = self._position_sizer.calculate_quantity(
+            equity=equity,
             risk_percentage=self._config.risk_percentage,
             entry_price=estimated_entry_price,
             stop_loss=stop_loss,
             commission_rate=self._config.commission_rate,
         )
 
+        self._validate_quantity(risk_based_quantity)
+
+        # Calculate the maximum quantity allowed by available margin.
+        margin_per_unit = estimated_entry_price / leverage
+        commission_per_unit = (
+            estimated_entry_price * self._config.commission_rate
+        )
+
+        cost_per_unit = margin_per_unit + commission_per_unit
+
+        margin_safety_factor = 0.99
+        max_margin_quantity = (
+            equity * margin_safety_factor
+        ) / cost_per_unit
+
+        # Respect both risk and margin constraints.
+        quantity = min(
+            risk_based_quantity,
+            max_margin_quantity,
+        )
+
         self._validate_quantity(quantity)
+
 
         # Create and execute the market order.
         order = Order(

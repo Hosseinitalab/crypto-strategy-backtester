@@ -1,7 +1,8 @@
 from backtester.analytics.models import AnalyticsResult
-from backtester.application import BacktestRunner
+from backtester.application.runner import BacktestRunner
 from backtester.application.models import BacktestRunResult
 from backtester.core.signals import PositionSide, SignalType
+
 
 
 class TestBacktestRunnerIntegration:
@@ -10,6 +11,7 @@ class TestBacktestRunnerIntegration:
         self,
         engine_factory,
         make_bars,
+        valid_backtest_configuration,
     ):
         engine, portfolio = engine_factory(
             signals={
@@ -27,7 +29,8 @@ class TestBacktestRunnerIntegration:
         result = runner.run(
             make_bars(
                 highs=[101.0, 101.0, 106.0, 101.0],
-            )
+            ),
+            configuration=valid_backtest_configuration,
         )
 
         assert isinstance(result, BacktestRunResult)
