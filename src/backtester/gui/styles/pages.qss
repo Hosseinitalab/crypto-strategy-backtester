@@ -1,0 +1,8 @@
+/* Comparison Page */
+
+QLabel#rankingMetricLabel {
+    color: #F2F4FC;
+    font-size: 14px;
+    font-weight: bold;
+    padding: 6px 4px;
+}

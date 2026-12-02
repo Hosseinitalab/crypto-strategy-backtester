@@ -75,12 +75,15 @@ class DynamicStackedWidget(QStackedWidget):
 class BacktestingPage(QWidget):
 
     backtest_completed = pyqtSignal(object)
+    backtest_running_changed = pyqtSignal(bool)
 
     def __init__(
         self,
         history_store: BacktestHistoryStore,
     ) -> None:
         super().__init__()
+
+        self.setObjectName("pageContainer")
 
         if not isinstance(history_store, BacktestHistoryStore):
             raise TypeError(
@@ -107,6 +110,7 @@ class BacktestingPage(QWidget):
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
 
         self.scroll_content = QWidget()
+        self.scroll_content.setObjectName("pageContent")
         main_layout.addWidget(self.scroll_area)
         content_layout = QVBoxLayout(self.scroll_content)
 
@@ -448,6 +452,7 @@ class BacktestingPage(QWidget):
         self.run_button.setMinimumHeight(40)
 
         self.cancel_button = QPushButton("Cancel Backtest")
+        self.cancel_button.setMinimumHeight(40)
         self.cancel_button.setEnabled(False)
 
         self.progress_bar = QProgressBar()
@@ -554,6 +559,9 @@ class BacktestingPage(QWidget):
 
         self._set_configuration_enabled(False)
         self.cancel_button.setEnabled(True)
+
+        self.backtest_running_changed.emit(True)
+
         self.status_label.setText("Backtest is running...")
 
         self.progress_bar.setRange(0, 100)
@@ -736,6 +744,8 @@ class BacktestingPage(QWidget):
 
         self._worker = None
         self._thread = None
+
+        self.backtest_running_changed.emit(False)
 
     def _on_progress_updated(
         self,

@@ -10,6 +10,8 @@ from backtester.data.providers.binance import BinanceDataProvider
 from backtester.data.quality import DataQualityError
 from backtester.persistence.history_store import BacktestHistoryStore
 
+from backtester.persistence.app_settings import AppSettings
+
 
 class BacktestWorker(QObject):
 
@@ -47,14 +49,8 @@ class BacktestWorker(QObject):
             cache = None
 
             if isinstance(self._provider, BinanceDataProvider):
-                cache_path = (
-                    Path.home()
-                    / ".digital_currency"
-                    / "cache"
-                    / "market_data.sqlite3"
-                )
-
-                cache = MarketDataCache(cache_path)
+                settings = AppSettings()
+                cache = MarketDataCache(settings.cache_database_path)
 
             market_data_service = MarketDataService(
                 provider=self._provider,

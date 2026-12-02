@@ -1,5 +1,3 @@
-from pathlib import Path
-
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -20,6 +18,9 @@ from backtester.gui.pages.results_page import ResultsPage
 from backtester.application.models import BacktestRunResult
 from backtester.persistence.history_store import BacktestHistoryStore
 
+from backtester.persistence.app_settings import AppSettings
+from backtester.gui.pages.settings_page import SettingsPage
+from backtester.gui.styles.loader import load_stylesheet
 
 
 class MainWindow(QMainWindow):
@@ -54,14 +55,11 @@ class MainWindow(QMainWindow):
         frame_geometry.moveCenter(available_geometry.center())
         self.move(frame_geometry.topLeft())
 
-        history_path = (
-            Path.home()
-            / ".digital_currency"
-            / "history"
-            / "backtest_history.sqlite3"
-        )
+        self._settings = AppSettings()
 
-        self._history_store = BacktestHistoryStore(history_path)
+        self._history_store = BacktestHistoryStore(
+            self._settings.history_database_path
+        )
 
         self._setup_ui()
         self._connect_signals()
@@ -104,6 +102,7 @@ class MainWindow(QMainWindow):
             "Results",
             "History",
             "Comparison",
+            "Settings",
         ]
 
         self.sidebar.addItems(navigation_items)
@@ -125,13 +124,18 @@ class MainWindow(QMainWindow):
             history_store=self._history_store
         )
 
+        self.settings_page = SettingsPage(
+            settings=self._settings
+        )
+
         self.pages.addWidget(self.dashboard_page)
-        self.pages.addWidget(QWidget())  # Market Data
-        self.pages.addWidget(QWidget())  # Strategies
+        self.pages.addWidget(QWidget())
+        self.pages.addWidget(QWidget())
         self.pages.addWidget(self.backtest_page)
         self.pages.addWidget(self.results_page)
         self.pages.addWidget(self.history_page)
-        self.pages.addWidget(self.comparison_page) #Comparison
+        self.pages.addWidget(self.comparison_page)
+        self.pages.addWidget(self.settings_page)
 
         self.sidebar.setCurrentRow(0)
 
@@ -144,6 +148,10 @@ class MainWindow(QMainWindow):
             self._on_backtest_completed
         )
 
+        self.backtest_page.backtest_running_changed.connect(
+            self._on_backtest_running_changed
+        )
+
         self.history_page.run_selected.connect(
             self._on_history_run_selected
         )
@@ -153,12 +161,7 @@ class MainWindow(QMainWindow):
         )
 
     def _load_stylesheet(self) -> None:
-        stylesheet_path = (
-            Path(__file__).parent / "styles" / "main.qss"
-        )
-
-        with stylesheet_path.open("r", encoding="utf-8") as file:
-            self.setStyleSheet(file.read())
+        self.setStyleSheet(load_stylesheet())
 
     def _on_navigation_changed(self, index: int) -> None:
         self.pages.setCurrentIndex(index)
@@ -192,3 +195,5 @@ class MainWindow(QMainWindow):
         self.history_page.load_history()
         self.comparison_page.load_history()
 
+    def _on_backtest_running_changed(self, is_running: bool) -> None:
+        self.settings_page.set_backtest_running(is_running)

@@ -1,0 +1,54 @@
+/* Tables */
+
+QTableWidget {
+    background-color: #1E1E2E;
+    alternate-background-color: #242436;
+    color: #CDD6F4;
+    border: 1px solid #45475A;
+    border-radius: 8px;
+    gridline-color: #38384D;
+    font-size: 13px;
+    selection-background-color: #45475A;
+    selection-color: #FFFFFF;
+    outline: none;
+}
+
+QTableWidget::item {
+    padding: 8px;
+    border: none;
+}
+
+QTableWidget::item:hover {
+    background-color: #313244;
+}
+
+QTableWidget::item:selected {
+    background-color: #45475A;
+    color: #FFFFFF;
+}
+
+/* Table Headers */
+
+QHeaderView::section {
+    background-color: #313244;
+    color: #CDD6F4;
+    padding: 10px 8px;
+    border: none;
+    border-bottom: 2px solid #89B4FA;
+    border-right: 1px solid #45475A;
+    font-size: 13px;
+    font-weight: bold;
+}
+
+QHeaderView::section:hover {
+    background-color: #45475A;
+    color: #FFFFFF;
+}
+
+/* Table Corner Button */
+
+QTableCornerButton::section {
+    background-color: #313244;
+    border: none;
+    border-bottom: 2px solid #89B4FA;
+}

@@ -1,0 +1,25 @@
+/* Sidebar Navigation */
+
+QListWidget {
+    background-color: #1E1E2E;
+    color: #CDD6F4;
+    border: none;
+    padding: 10px;
+    font-size: 14px;
+    outline: none;
+}
+
+QListWidget::item {
+    padding: 12px;
+    margin: 4px 0;
+    border-radius: 6px;
+}
+
+QListWidget::item:hover {
+    background-color: #313244;
+}
+
+QListWidget::item:selected {
+    background-color: #45475A;
+    color: #FFFFFF;
+}

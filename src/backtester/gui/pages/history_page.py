@@ -68,8 +68,22 @@ class HistoryPage(QWidget):
 
         self.history_table.setAlternatingRowColors(True)
 
+        # Center column headers
+        self.history_table.horizontalHeader().setDefaultAlignment(
+            Qt.AlignmentFlag.AlignCenter
+        )
+
+        # Adjust column widths based on their contents
         self.history_table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Stretch
+            QHeaderView.ResizeMode.ResizeToContents
+        )
+
+        # Let the last column use the remaining available space
+        self.history_table.horizontalHeader().setStretchLastSection(True)
+
+        # Automatically adjust row heights
+        self.history_table.verticalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.ResizeToContents
         )
 
         # History Actions
@@ -112,17 +126,32 @@ class HistoryPage(QWidget):
             for column_index, value in enumerate(values):
                 item = QTableWidgetItem(str(value))
 
+                # Center all table cells
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+
+                # Store run ID in the first column
                 if column_index == 0:
                     item.setData(
                         Qt.ItemDataRole.UserRole,
                         run["run_id"],
                     )
 
+                # Color Total Return
+                if column_index == 6:
+                    total_return = run["total_return"]
+
+                    if total_return > 0:
+                        item.setForeground(Qt.GlobalColor.darkGreen)
+                    elif total_return < 0:
+                        item.setForeground(Qt.GlobalColor.red)
+
                 self.history_table.setItem(
                     row_index,
                     column_index,
                     item,
                 )
+
+        self.history_table.resizeRowsToContents()
 
     def _on_row_double_clicked(
         self,

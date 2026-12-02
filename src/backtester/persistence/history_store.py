@@ -5,8 +5,6 @@ from contextlib import contextmanager
 from typing import Generator
 
 from backtester.application.models import BacktestRunResult
-from backtester.persistence.json_codec import encode_backtest_run_result
-
 from backtester.persistence.json_codec import (
     encode_backtest_run_result,
     decode_backtest_run_result,

@@ -1,36 +1,14 @@
 
-/* Sidebar */
+/* Page Titles */
 
-QListWidget {
-    background-color: #1E1E2E;
+QLabel#pageTitle {
     color: #CDD6F4;
-    border: none;
-    padding: 10px;
-    font-size: 14px;
-    outline: none;
+    font-size: 22px;
+    font-weight: bold;
+    padding: 10px 0;
 }
 
-QListWidget::item {
-    padding: 12px;
-    margin: 4px 0;
-    border-radius: 6px;
-}
-
-QListWidget::item:hover {
-    background-color: #313244;
-}
-
-QListWidget::item:selected {
-    background-color: #45475A;
-    color: #FFFFFF;
-}
-
-
-/* Main Content */
-
-QMainWindow {
-    background-color: #181825;
-}
+/* Content Header */
 
 QLabel#contentTitle {
     color: #CDD6F4;
@@ -39,15 +17,7 @@ QLabel#contentTitle {
     padding: 15px;
 }
 
-
-/* Dashboard */
-
-QLabel#pageTitle {
-    color: #CDD6F4;
-    font-size: 22px;
-    font-weight: bold;
-    padding: 10px 0;
-}
+/* Dashboard Statistics */
 
 QLabel#statCard {
     background-color: #313244;
@@ -58,41 +28,31 @@ QLabel#statCard {
     border-radius: 10px;
 }
 
-/* Results Page */
+/* Group Boxes */
 
-QGroupBox#resultsGroupBox {
-    color: #1E1E2E;
-    font-size: 15px;
+QGroupBox {
+    color: #CDD6F4;
+    font-size: 14px;
     font-weight: bold;
-    border: 1px solid #BAC2DE;
+    border: 1px solid #45475A;
     border-radius: 8px;
     margin-top: 12px;
-    padding: 15px 10px 10px 10px;
+    padding: 12px;
 }
 
-QGroupBox#resultsGroupBox::title {
+QGroupBox::title {
+    color: #89B4FA;
     subcontrol-origin: margin;
     left: 12px;
     padding: 0 6px;
-    color: #1E1E2E;
 }
 
-QGroupBox#resultsGroupBox QLabel {
-    color: #313244;
-    font-size: 13px;
-    font-weight: normal;
-    padding: 4px;
+/* Database Status */
+
+QLabel#databaseStatus {
+    color: #CDD6F4;
+    font-size: 12px;
 }
-
-
-/* Backtesting Page */
-
-QGroupBox {
-    color: #1E1E2E;
-    font-size: 14px;
-    font-weight: bold;
-}
-
 
 /* Scrollbars */
 
@@ -123,8 +83,7 @@ QScrollBar::sub-page:vertical {
     background: none;
 }
 
-
-/* Results Tabs */
+/* Tabs */
 
 QTabWidget::pane {
     background-color: #1E1E2E;
@@ -156,4 +115,48 @@ QTabBar::tab:selected {
 QTabBar::tab:hover:!selected {
     background-color: #585B70;
     color: #FFFFFF;
+}
+
+/* Page Backgrounds */
+
+QWidget#pageContainer,
+QWidget#pageContent {
+    background-color: #181825;
+}
+
+/* Labels inside Group Boxes */
+
+QGroupBox QLabel {
+    color: #CDD6F4;
+}
+
+/* Message Boxes */
+
+QMessageBox {
+    background-color: #1E1E2E;
+    color: #CDD6F4;
+}
+
+QMessageBox QLabel {
+    color: #CDD6F4;
+    background-color: transparent;
+}
+
+QMessageBox QPushButton {
+    background-color: #313244;
+    color: #CDD6F4;
+    border: 1px solid #585B70;
+    border-radius: 5px;
+    padding: 6px 16px;
+    min-width: 75px;
+    min-height: 25px;
+}
+
+QMessageBox QPushButton:hover {
+    background-color: #45475A;
+    border-color: #89B4FA;
+}
+
+QMessageBox QPushButton:pressed {
+    background-color: #313A52;
 }

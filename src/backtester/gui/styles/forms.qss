@@ -1,0 +1,242 @@
+/* ComboBox */
+
+QComboBox {
+    background-color: #1E1E2E;
+    color: #CDD6F4;
+    border: 1px solid #45475A;
+    border-radius: 4px;
+    padding: 5px 9px;
+    min-height: 24px;
+    font-size: 13px;
+}
+
+QComboBox:hover {
+    border-color: #6C7086;
+    background-color: #252538;
+}
+
+QComboBox:focus {
+    border: 1px solid #89B4FA;
+}
+
+QComboBox::drop-down {
+    width: 28px;
+    border: none;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+}
+
+QComboBox::down-arrow {
+    image: url(assets/dropdown_arrow.svg);
+    width: 12px;
+    height: 12px;
+}
+
+/* ComboBox Popup */
+
+QComboBox QAbstractItemView {
+    border: none;
+    outline: none;
+    background-color: #242436;
+    color: #CDD6F4;
+    selection-background-color: #313A52;
+    selection-color: #89B4FA;
+}
+
+QComboBox QAbstractItemView::item {
+    min-height: 30px;
+    padding: 7px 10px;
+}
+
+QComboBox QAbstractItemView::item:hover {
+    background-color: #38384D;
+    color: #FFFFFF;
+}
+
+QComboBox QAbstractItemView::item:selected {
+    background-color: #313A52;
+    color: #89B4FA;
+}
+
+/* Ranking Metric ComboBox */
+
+QComboBox#rankingMetricCombo {
+    background-color: #313244;
+    color: #CDD6F4;
+    border: 1px solid #585B70;
+    border-radius: 5px;
+    padding: 4px 8px;
+    min-width: 120px;
+    max-width: 150px;
+    font-size: 12px;
+    font-weight: normal;
+}
+
+QComboBox#rankingMetricCombo:hover {
+    border: 1px solid #89B4FA;
+}
+
+QComboBox#rankingMetricCombo:focus {
+    border: 1px solid #89B4FA;
+}
+
+QComboBox#rankingMetricCombo::drop-down {
+    border: none;
+    width: 22px;
+}
+
+
+/* Date Edit and Spin Boxes */
+
+QDateEdit,
+QDateTimeEdit,
+QSpinBox,
+QDoubleSpinBox {
+    background-color: #242436;
+    color: #CDD6F4;
+    border: 1px solid #45475A;
+    border-radius: 4px;
+    padding: 5px 8px;
+    min-height: 24px;
+    font-size: 13px;
+}
+
+QDateEdit:hover,
+QDateTimeEdit:hover,
+QSpinBox:hover,
+QDoubleSpinBox:hover {
+    border-color: #6C7086;
+}
+
+QDateEdit:focus,
+QDateTimeEdit:focus,
+QSpinBox:focus,
+QDoubleSpinBox:focus {
+    border: 1px solid #89B4FA;
+}
+
+QDateEdit::drop-down,
+QDateTimeEdit::drop-down {
+    background-color: #313244;
+    border: none;
+    width: 25px;
+}
+
+QSpinBox::up-button,
+QSpinBox::down-button,
+QDoubleSpinBox::up-button,
+QDoubleSpinBox::down-button {
+    background-color: #313244;
+    border: none;
+    width: 18px;
+}
+
+
+/* Calendar Popup */
+
+QCalendarWidget QWidget {
+    background-color: #3B3D52;
+    color: #CDD6F4;
+}
+
+
+/* Calendar Year SpinBox Buttons */
+
+QCalendarWidget QSpinBox::up-button,
+QCalendarWidget QSpinBox::down-button {
+    background-color: #3B3D52;
+    border: 1px solid #585B70;
+    width: 18px;
+    subcontrol-origin: border;
+}
+
+QCalendarWidget QSpinBox::up-button {
+    subcontrol-position: top right;
+    border-top-right-radius: 3px;
+}
+
+QCalendarWidget QSpinBox::down-button {
+    subcontrol-position: bottom right;
+    border-bottom-right-radius: 3px;
+}
+
+QCalendarWidget QSpinBox::up-button:hover,
+QCalendarWidget QSpinBox::down-button:hover {
+    background-color: #89B4FA;
+}
+
+QCalendarWidget QSpinBox::up-button:pressed,
+QCalendarWidget QSpinBox::down-button:pressed {
+    background-color: #313A52;
+}
+
+
+/* Month and Year Navigation */
+
+QCalendarWidget QToolButton {
+    background-color: #45475A;
+    color: #FFFFFF;
+    border: 1px solid #585B70;
+    border-radius: 4px;
+    padding: 5px;
+    min-width: 24px;
+    min-height: 22px;
+    font-weight: bold;
+}
+
+QCalendarWidget QToolButton:hover {
+    background-color: #585B70;
+    border-color: #89B4FA;
+}
+
+QCalendarWidget QToolButton:pressed {
+    background-color: #313A52;
+}
+
+/* Month and Year Menu */
+
+QCalendarWidget QMenu {
+    background-color: #3B3D52;
+    color: #CDD6F4;
+    border: 1px solid #585B70;
+}
+
+QCalendarWidget QSpinBox {
+    background-color: #45475A;
+    color: #FFFFFF;
+    border: 1px solid #585B70;
+    border-radius: 3px;
+    padding: 3px;
+}
+
+/* Calendar Days */
+
+QCalendarWidget QTableView {
+    background-color: #313244;
+    color: #CDD6F4;
+    selection-background-color: #89B4FA;
+    selection-color: #181825;
+    gridline-color: #45475A;
+    outline: none;
+}
+
+QCalendarWidget QTableView::item:hover {
+    background-color: #45475A;
+    color: #FFFFFF;
+}
+
+QCalendarWidget QAbstractItemView:enabled {
+    color: #CDD6F4;
+    selection-background-color: #89B4FA;
+    selection-color: #181825;
+}
+
+QCalendarWidget QAbstractItemView:disabled {
+    color: #7F849C;
+}
+
+/* Global Labels */
+
+QLabel {
+    color: #CDD6F4;
+}

@@ -1,0 +1,22 @@
+/* Main Window */
+
+QMainWindow {
+    background-color: #181825;
+}
+
+/* Global Labels */
+
+QLabel {
+    color: #CDD6F4;
+}
+
+/* Global Line Edits */
+
+QLineEdit {
+    background-color: #242436;
+    color: #CDD6F4;
+    border: 1px solid #45475A;
+    border-radius: 5px;
+    padding: 6px;
+    selection-background-color: #45475A;
+}

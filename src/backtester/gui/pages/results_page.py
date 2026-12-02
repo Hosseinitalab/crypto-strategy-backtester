@@ -298,6 +298,7 @@ class ResultsPage(QWidget):
     def __init__(self) -> None:
         super().__init__()
 
+        self.setObjectName("pageContainer")
         self._setup_ui()
 
     def _setup_ui(self) -> None:
@@ -308,6 +309,7 @@ class ResultsPage(QWidget):
 
         # Overview Tab
         overview_widget = QWidget()
+        overview_widget.setObjectName("pageContent")
         overview_layout = QVBoxLayout(overview_widget)
 
         overview_scroll = QScrollArea()
@@ -315,6 +317,7 @@ class ResultsPage(QWidget):
         overview_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
 
         overview_content = QWidget()
+        overview_content.setObjectName("pageContent")
         self.overview_layout = QVBoxLayout(overview_content)
 
         overview_scroll.setWidget(overview_content)
@@ -326,6 +329,7 @@ class ResultsPage(QWidget):
         charts_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
 
         charts_widget = QWidget()
+        charts_widget.setObjectName("pageContent")
         charts_layout = QVBoxLayout(charts_widget)
 
         charts_layout.setContentsMargins(10, 10, 10, 10)
@@ -575,14 +579,14 @@ class ResultsPage(QWidget):
 
         self.equity_legend_layout.addWidget(
             self._create_legend_item(
-                color="#1E88E5",
+                color="#89B4FA",
                 label="Equity Curve",
             )
         )
 
         self.equity_legend_layout.addWidget(
             self._create_legend_item(
-                color="#757575",
+                color="#A6ADC8",
                 label="Initial Capital",
                 dashed=True,
             )
@@ -594,10 +598,11 @@ class ResultsPage(QWidget):
             }
         )
         self.equity_plot.setMinimumHeight(250)
-        self.equity_plot.setBackground("#FFFFFF")
+        self.equity_plot.setBackground("#1E1E2E")
         self.equity_plot.showGrid(x=True, y=True, alpha=0.25)
         self.equity_plot.setLabel("left", "Equity (USDT)")
         self.equity_plot.setLabel("bottom", "Time")
+        self._apply_dark_plot_theme(self.equity_plot)
 
         equity_layout.addWidget(self.equity_plot)
         charts_layout.addWidget(self.equity_group, stretch=1)
@@ -615,10 +620,11 @@ class ResultsPage(QWidget):
             }
         )
         self.drawdown_plot.setMinimumHeight(250)
-        self.drawdown_plot.setBackground("#FFFFFF")
+        self.drawdown_plot.setBackground("#1E1E2E")
         self.drawdown_plot.showGrid(x=True, y=True, alpha=0.25)
         self.drawdown_plot.setLabel("left", "Drawdown (%)")
         self.drawdown_plot.setLabel("bottom", "Time")
+        self._apply_dark_plot_theme(self.drawdown_plot)
 
         drawdown_layout.addWidget(self.drawdown_plot)
         charts_layout.addWidget(self.drawdown_group, stretch=1)
@@ -643,7 +649,8 @@ class ResultsPage(QWidget):
             enableMenu=False
         )
         self.pnl_distribution_plot.setMinimumHeight(250)
-        self.pnl_distribution_plot.setBackground("#FFFFFF")
+        self.pnl_distribution_plot.setBackground("#1E1E2E")
+        self._apply_dark_plot_theme(self.pnl_distribution_plot)
         self.pnl_distribution_plot.showGrid(
             x=True,
             y=True,
@@ -1013,7 +1020,7 @@ class ResultsPage(QWidget):
         self.equity_plot.plot(
             timestamps,
             equity_values,
-            pen=pg.mkPen("#1E88E5", width=2),
+            pen=pg.mkPen("#89B4FA", width=2),
         )
 
         # Initial Capital Reference Line
@@ -1021,7 +1028,7 @@ class ResultsPage(QWidget):
             [timestamps[0], timestamps[-1]],
             [initial_capital, initial_capital],
             pen=pg.mkPen(
-                "#757575",
+                "#A6ADC8",
                 width=1.5,
                 style=Qt.PenStyle.DashLine,
             ),
@@ -1063,7 +1070,7 @@ class ResultsPage(QWidget):
         self.drawdown_plot.plot(
             timestamps,
             drawdowns,
-            pen=pg.mkPen("#E53935", width=2),
+            pen=pg.mkPen("#F38BA8", width=2),
             fillLevel=0,
             brush=(229, 57, 53, 35),
         )
@@ -1071,6 +1078,7 @@ class ResultsPage(QWidget):
     def _create_trade_history_tab(self) -> QWidget:
 
         widget = QWidget()
+        widget.setObjectName("pageContent")
         layout = QVBoxLayout(widget)
 
         title = QLabel("Trade History")
@@ -1239,8 +1247,7 @@ class ResultsPage(QWidget):
 
                 elif column == 7:
                     item.setTextAlignment(
-                        Qt.AlignmentFlag.AlignRight
-                        | Qt.AlignmentFlag.AlignVCenter
+                        Qt.AlignmentFlag.AlignCenter
                     )
 
                     if trade.net_pnl > 0:
@@ -1481,7 +1488,7 @@ class ResultsPage(QWidget):
 
                 label = pg.TextItem(
                     text=str(int(count)),
-                    color="#333333",
+                    color="#CDD6F4",
                     anchor=(0.5, 1.0),
                 )
 
@@ -1514,7 +1521,7 @@ class ResultsPage(QWidget):
                 pos=0,
                 angle=90,
                 pen=pg.mkPen(
-                    "#757575",
+                    "#A6ADC8",
                     width=1,
                     style=Qt.PenStyle.DashLine,
                 ),
@@ -1546,6 +1553,14 @@ class ResultsPage(QWidget):
 
         if self.histogram_mode.currentText() == "Manual":
             self._plot_pnl_distribution(self._pnl_trades)
+
+    def _apply_dark_plot_theme(self, plot: pg.PlotWidget) -> None:
+        for axis_name in ("left", "bottom"):
+            axis = plot.getAxis(axis_name)
+            axis.setPen(pg.mkPen("#A6ADC8"))
+            axis.setTextPen(pg.mkPen("#CDD6F4"))
+
+        plot.showGrid(x=True, y=True, alpha=0.2)
 
     @staticmethod
     def _format_duration(duration: timedelta | None) -> str:
