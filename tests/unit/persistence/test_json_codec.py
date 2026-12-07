@@ -15,6 +15,7 @@ from backtester.persistence.json_codec import (
     _encode_value,
     _decode_value,
 )
+from backtester.portfolio.models import ExitReason, MarginMode
 
 
 
@@ -160,3 +161,100 @@ def test_dictionary_with_reserved_key_round_trip():
     assert decoded == original
     assert type(decoded) is dict
     assert type(decoded["nested"]) is dict
+
+
+def test_round_trip_preserves_trade_liquidation_fee(
+    valid_backtest_result,
+    valid_analytics_result,
+    valid_backtest_configuration,
+):
+    original_trade = valid_backtest_result.trades[0]
+
+    updated_trade = dataclasses.replace(
+        original_trade,
+        exit_reason=ExitReason.LIQUIDATION,
+        exit_signal_timestamp=None,
+        exit_price=90.0,
+        exit_requested_price=90.0,
+        exit_slippage=0.0,
+        liquidation_fee=0.25,
+        insurance_fund_loss=0.0,
+    )
+
+    updated_backtest = dataclasses.replace(
+        valid_backtest_result,
+        trades=(updated_trade, *valid_backtest_result.trades[1:]),
+    )
+
+    original_result = BacktestRunResult(
+        backtest=updated_backtest,
+        analytics=valid_analytics_result,
+        configuration=valid_backtest_configuration,
+    )
+
+    encoded = encode_backtest_run_result(original_result)
+    decoded = decode_backtest_run_result(encoded)
+
+    assert decoded == original_result
+
+    decoded_trade = decoded.backtest.trades[0]
+
+    assert decoded_trade.exit_reason is ExitReason.LIQUIDATION
+    assert decoded_trade.liquidation_fee == pytest.approx(0.25)
+    assert decoded_trade.insurance_fund_loss == 0.0
+
+
+def test_decode_old_trade_without_liquidation_fields(
+    valid_backtest_result,
+    valid_analytics_result,
+    valid_backtest_configuration,
+):
+    original_result = BacktestRunResult(
+        backtest=valid_backtest_result,
+        analytics=valid_analytics_result,
+        configuration=valid_backtest_configuration,
+    )
+
+    payload = json.loads(
+        encode_backtest_run_result(original_result)
+    )
+
+    def remove_liquidation_fields(value):
+        if isinstance(value, dict):
+            if (
+                value.get("__type__") == "dataclass"
+                and value.get("class", "").endswith(".Trade")
+            ):
+                value["fields"].pop("liquidation_fee", None)
+                value["fields"].pop("insurance_fund_loss", None)
+
+            for item in value.values():
+                remove_liquidation_fields(item)
+
+        elif isinstance(value, list):
+            for item in value:
+                remove_liquidation_fields(item)
+
+    remove_liquidation_fields(payload["data"])
+
+    decoded = decode_backtest_run_result(json.dumps(payload))
+
+    assert isinstance(decoded, BacktestRunResult)
+
+    for trade in decoded.backtest.trades:
+        assert trade.liquidation_fee == 0.0
+        assert trade.insurance_fund_loss == 0.0
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        MarginMode.ISOLATED,
+        MarginMode.CROSS,
+    ],
+)
+def test_margin_mode_round_trip(mode):
+    encoded = _encode_value(mode)
+    decoded = _decode_value(encoded)
+
+    assert decoded is mode

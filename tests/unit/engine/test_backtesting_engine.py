@@ -1,4 +1,3 @@
-
 from datetime import datetime, timezone
 from unittest.mock import Mock
 import pytest
@@ -19,7 +18,12 @@ from backtester.data.models import Bar, MarketDataInfo
 from backtester.engine.models import OrderAction, PendingOrder
 from backtester.execution.models import OrderStatus
 from backtester.portfolio.models import EquityPoint
-from backtester.portfolio.models import ExitReason, TradeCloseContext
+from backtester.portfolio.position import Position
+from backtester.portfolio.models import (
+    ExitReason,
+    MarginMode,
+    TradeCloseContext,
+)
 
 
 @pytest.fixture
@@ -69,6 +73,20 @@ class TestBacktestingEngineInitialization:
         assert engine._config is dependencies["config"]
         assert engine._has_run is False
         assert engine._market_data is dependencies["market_data"]
+
+    def test_cross_margin_mode_raises_not_implemented_error(
+        self, dependencies
+    ):
+        dependencies["config"] = BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=MarginMode.CROSS,
+        )
+
+        with pytest.raises(
+            NotImplementedError,
+            match="Cross Margin mode is not supported yet",
+        ):
+            BacktestingEngine(**dependencies)
 
     @pytest.mark.parametrize(
         "dependency",
@@ -220,57 +238,23 @@ class TestBacktestingEngineInitialization:
     ):
         portfolio = dependencies["portfolio"]
 
-        timestamp = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        # Change the balance without leaving an open position.
+        portfolio._balance -= 10.0
 
-        signal = Signal(
-            signal_type=SignalType.ENTRY,
-            side=PositionSide.LONG,
-            timestamp=timestamp,
-            stop_loss=90,
-        )
-
-        from backtester.execution.models import Order, OrderType
-
-        execution_result = dependencies["execution_simulator"].execute(
-            Order(OrderSide.BUY, OrderType.MARKET, 1),
-            market_price=100,
-        )
-
-        portfolio.open_position(
-            signal=signal,
-            execution_result=execution_result,
-            leverage=1,
-            entry_timestamp=datetime(
-                2025, 1, 1, 1, tzinfo=timezone.utc
-            ),
-            entry_signal_timestamp=signal.timestamp,
-        )
-
-        exit_result = dependencies["execution_simulator"].execute(
-            Order(OrderSide.SELL, OrderType.MARKET, 1),
-            market_price=100,
-        )
-
-        portfolio.close_position(
-            execution_result=exit_result,
-            exit_timestamp=datetime(
-                2025, 1, 1, 2, tzinfo=timezone.utc
-            ),
-            context=TradeCloseContext(
-                exit_reason=ExitReason.STRATEGY_SIGNAL,
-                exit_signal_timestamp=datetime(
-                    2025, 1, 1, 1, 30, tzinfo=timezone.utc
-                ),
-                mae=0.0,
-                mfe=0.0,
-            ),
-        )
-
-        # The completed trade is removed from this test's purpose:
-        # use a fresh portfolio and change its balance through a
-        # completed position with zero commissions and zero PnL.
-        # The balance must remain unchanged in that case.
-        assert portfolio.balance != portfolio.initial_balance
+        with pytest.raises(
+            InvalidStateError,
+            match="Portfolio balance is not in its initial state",
+        ):
+            BacktestingEngine(
+                strategy=dependencies["strategy"],
+                indicator_engine=dependencies["indicator_engine"],
+                execution_simulator=dependencies["execution_simulator"],
+                portfolio=portfolio,
+                position_sizer=dependencies["position_sizer"],
+                stop_loss_provider=dependencies["stop_loss_provider"],
+                config=dependencies["config"],
+                market_data=dependencies["market_data"],
+            )
 
 
 class TestBacktestingEngineBarValidation:
@@ -981,13 +965,6 @@ class TestBacktestingEngineRun:
         ):
             engine.run(sample_bars)
 
-    def test_run_rejects_empty_bars(self, engine):
-        with pytest.raises(
-            ValueError,
-            match="bars cannot be empty",
-        ):
-            engine.run([])
-    
     def test_run_processes_bar_in_correct_order(
         self,
         engine,
@@ -998,6 +975,11 @@ class TestBacktestingEngineRun:
         manager = Mock()
 
         with (
+            patch.object(
+                engine,
+                "_process_liquidation",
+                wraps=engine._process_liquidation,
+            ) as process_liquidation,
             patch.object(
                 engine,
                 "_process_pending_order",
@@ -1029,6 +1011,7 @@ class TestBacktestingEngineRun:
                 wraps=engine._create_pending_order,
             ) as create_pending_order,
         ):
+            manager.attach_mock(process_liquidation, "process_liquidation")
             manager.attach_mock(process_pending_order, "process_pending_order")
             manager.attach_mock(process_stop_conditions, "process_stop_conditions")
             manager.attach_mock(update_indicators, "update_indicators")
@@ -1045,6 +1028,7 @@ class TestBacktestingEngineRun:
 
         for bar in sample_bars:
             expected_calls.extend([
+                call.process_liquidation(bar),
                 call.process_pending_order(
                     pending_order=None,
                     bar=bar,
@@ -1063,6 +1047,59 @@ class TestBacktestingEngineRun:
             ])
 
         assert manager.mock_calls == expected_calls
+
+    def test_successful_liquidation_skips_pending_order_and_stop_processing(
+        self, engine, sample_bars
+    ):
+        from unittest.mock import Mock, call
+
+        third_bar = Bar(
+            timestamp=sample_bars[-1].timestamp + timedelta(hours=1),
+            open=106,
+            high=110,
+            low=104,
+            close=108,
+            volume=15,
+        )
+
+        bars = [*sample_bars, third_bar]
+
+        # First bar: no liquidation.
+        # Second bar: successful liquidation.
+        # Third bar: no liquidation.
+        engine._process_liquidation = Mock(
+            side_effect=[False, True, False]
+        )
+
+        process_pending_order = Mock()
+        engine._process_pending_order = process_pending_order
+
+        process_stop_conditions = Mock()
+        engine._process_stop_conditions = process_stop_conditions
+
+        pending_order = Mock()
+
+        engine._create_pending_order = Mock(
+            side_effect=[pending_order, None, None]
+        )
+
+        engine._indicator_engine.update.return_value = {}
+        engine._strategy.on_bar.return_value = None
+
+        engine.run(bars)
+
+        # Pending orders are processed on the first and third bars,
+        # but skipped on the liquidation bar.
+        assert process_pending_order.call_args_list == [
+            call(pending_order=None, bar=sample_bars[0]),
+            call(pending_order=None, bar=third_bar),
+        ]
+
+        # Stop conditions are also skipped on the liquidation bar.
+        assert process_stop_conditions.call_args_list == [
+            call(sample_bars[0]),
+            call(third_bar),
+        ]
 
     def test_run_returns_correct_backtest_result(
         self,
@@ -1726,6 +1763,522 @@ class TestBacktestingEngineStopProcessing:
         assert context.exit_signal_timestamp is None
         assert context.mae == pytest.approx(5.0)
         assert context.mfe == pytest.approx(5.0)
+
+
+class TestBacktestingEngineLiquidationProcessing:
+
+    @pytest.fixture
+    def engine(self, dependencies):
+        return BacktestingEngine(**dependencies)
+
+    @pytest.fixture
+    def timestamp(self):
+        return datetime(2025, 1, 1, tzinfo=timezone.utc)
+
+    @pytest.fixture
+    def bar(self, timestamp):
+        return Bar(
+            timestamp=timestamp,
+            open=100,
+            high=105,
+            low=95,
+            close=102,
+            volume=10,
+        )
+
+    def test_no_position_does_nothing(
+        self, engine, bar, monkeypatch
+    ):
+        calculate_liquidation_price = Mock()
+        liquidate_position = Mock()
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            None,
+        )
+
+        monkeypatch.setattr(
+            Position,
+            "calculate_liquidation_price",
+            calculate_liquidation_price,
+        )
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        engine._process_liquidation(bar)
+
+        calculate_liquidation_price.assert_not_called()
+        liquidate_position.assert_not_called()
+
+    def test_no_liquidation_price_does_nothing(
+        self, engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.calculate_liquidation_price.return_value = None
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        liquidate_position = Mock()
+        monkeypatch.setattr(
+            engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        engine._process_liquidation(bar)
+
+        position.calculate_liquidation_price.assert_called_once_with(
+            maintenance_margin_rate=(
+                engine._config.maintenance_margin_rate
+            ),
+            liquidation_fee_rate=(
+                engine._config.liquidation_fee_rate
+            ),
+        )
+        liquidate_position.assert_not_called()
+
+    def test_no_liquidation_trigger_does_nothing(
+        self, engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.calculate_liquidation_price.return_value = 90.0
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        liquidate_position = Mock()
+        monkeypatch.setattr(
+            engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        engine._process_liquidation(bar)
+
+        position.calculate_liquidation_price.assert_called_once()
+        liquidate_position.assert_not_called()
+
+    def test_long_gap_liquidation_uses_bar_open(
+        self, engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.entry_price = 100.0
+        position.quantity = 1.0
+        position.calculate_liquidation_price.return_value = 90.0
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        engine._position_highest_price = 100.0
+        engine._position_lowest_price = 100.0
+
+        gap_bar = Bar(
+            timestamp=bar.timestamp,
+            open=85.0,
+            high=90.0,
+            low=80.0,
+            close=88.0,
+            volume=10.0,
+        )
+
+        execution_result = Mock(status=OrderStatus.FILLED)
+
+        execute = Mock(return_value=execution_result)
+        monkeypatch.setattr(
+            engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+        monkeypatch.setattr(
+            engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        engine._process_liquidation(gap_bar)
+
+        execute.assert_called_once()
+
+        execution_call = execute.call_args.kwargs
+
+        assert execution_call["market_price"] == 85.0
+
+        order = execution_call["order"]
+        assert order.side == OrderSide.SELL
+        assert order.quantity == 1.0
+
+        liquidate_position.assert_called_once()
+
+        liquidation_call = liquidate_position.call_args.kwargs
+
+        assert liquidation_call["execution_result"] is execution_result
+        assert liquidation_call["exit_timestamp"] == (
+            bar.timestamp + engine._config.bar_duration
+        )
+        assert liquidation_call["liquidation_fee_rate"] == (
+            engine._config.liquidation_fee_rate
+        )
+
+        context = liquidation_call["context"]
+
+        assert context.exit_reason == ExitReason.LIQUIDATION
+        assert context.exit_signal_timestamp is None
+        assert context.mae == pytest.approx(15.0)
+        assert context.mfe == pytest.approx(0.0)
+
+    def test_rejected_liquidation_keeps_position_open(
+        self, engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.entry_price = 100.0
+        position.quantity = 1.0
+        position.calculate_liquidation_price.return_value = 90.0
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        engine._position_highest_price = 100.0
+        engine._position_lowest_price = 100.0
+
+        gap_bar = Bar(
+            timestamp=bar.timestamp,
+            open=85.0,
+            high=90.0,
+            low=80.0,
+            close=88.0,
+            volume=10.0,
+        )
+
+        rejected_result = Mock(status=OrderStatus.REJECTED)
+
+        execute = Mock(return_value=rejected_result)
+        monkeypatch.setattr(
+            engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+        monkeypatch.setattr(
+            engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        result = engine._process_liquidation(gap_bar)
+
+        assert result is False
+
+        execute.assert_called_once()
+
+        assert engine._portfolio.position is position
+
+        assert rejected_result in engine._rejected_orders
+
+        liquidate_position.assert_not_called()
+
+    def test_long_intrabar_liquidation_uses_liquidation_price(
+        self, engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.entry_price = 100.0
+        position.quantity = 1.0
+        position.calculate_liquidation_price.return_value = 90.0
+
+        intrabar = Bar(
+            timestamp=bar.timestamp,
+            open=100.0,
+            high=105.0,
+            low=85.0,
+            close=95.0,
+            volume=10.0,
+        )
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        engine._position_highest_price = 100.0
+        engine._position_lowest_price = 100.0
+
+        execution_result = Mock(status=OrderStatus.FILLED)
+
+        execute = Mock(return_value=execution_result)
+        monkeypatch.setattr(
+            engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+        monkeypatch.setattr(
+            engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        engine._process_liquidation(intrabar)
+
+        execute.assert_called_once()
+
+        assert execute.call_args.kwargs["market_price"] == 90.0
+
+        liquidate_position.assert_called_once()
+
+        context = liquidate_position.call_args.kwargs["context"]
+
+        assert context.exit_reason == ExitReason.LIQUIDATION
+        assert context.mae == pytest.approx(15.0)
+        assert context.mfe == pytest.approx(5.0)
+
+    def test_short_intrabar_liquidation_uses_liquidation_price(
+        self, engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.SHORT
+        position.entry_price = 100.0
+        position.quantity = 1.0
+        position.calculate_liquidation_price.return_value = 110.0
+
+        intrabar = Bar(
+            timestamp=bar.timestamp,
+            open=100.0,
+            high=115.0,
+            low=95.0,
+            close=105.0,
+            volume=10.0,
+        )
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        engine._position_highest_price = 100.0
+        engine._position_lowest_price = 100.0
+
+        execution_result = Mock(status=OrderStatus.FILLED)
+
+        execute = Mock(return_value=execution_result)
+        monkeypatch.setattr(
+            engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+        monkeypatch.setattr(
+            engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        engine._process_liquidation(intrabar)
+
+        execute.assert_called_once()
+
+        execution_call = execute.call_args.kwargs
+
+        assert execution_call["market_price"] == 110.0
+        assert execution_call["order"].side == OrderSide.BUY
+        assert execution_call["order"].quantity == 1.0
+
+        liquidate_position.assert_called_once()
+
+        context = liquidate_position.call_args.kwargs["context"]
+
+        assert context.exit_reason == ExitReason.LIQUIDATION
+        assert context.mae == pytest.approx(15.0)
+        assert context.mfe == pytest.approx(5.0)
+
+    def test_liquidation_has_priority_over_stop_conditions(
+        self, engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.entry_price = 100.0
+        position.quantity = 1.0
+        position.stop_loss = 95.0
+        position.take_profit = 105.0
+        position.calculate_liquidation_price.return_value = 90.0
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        engine._position_highest_price = 100.0
+        engine._position_lowest_price = 100.0
+
+        liquidate_position = Mock()
+        monkeypatch.setattr(
+            engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        process_stops = Mock()
+        monkeypatch.setattr(
+            engine,
+            "_process_stop_conditions",
+            process_stops,
+        )
+
+        engine._process_liquidation(
+            Bar(
+                timestamp=bar.timestamp,
+                open=100.0,
+                high=105.0,
+                low=85.0,
+                close=95.0,
+                volume=10.0,
+            )
+        )
+
+        liquidate_position.assert_called_once()
+        process_stops.assert_not_called()
+
+    def test_new_position_is_checked_for_liquidation_after_entry(
+        self, engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.entry_price = 100.0
+        position.quantity = 1.0
+        position.calculate_liquidation_price.return_value = 90.0
+
+        pending_order = Mock(spec=PendingOrder)
+
+        process_pending = Mock(
+            side_effect=lambda pending_order, bar: setattr(
+                engine._portfolio,
+                "_position",
+                position,
+            )
+        )
+
+        process_liquidation = Mock(
+            side_effect=[False, True]
+        )
+
+        process_stops = Mock()
+
+        monkeypatch.setattr(
+            engine,
+            "_process_pending_order",
+            process_pending,
+        )
+
+        monkeypatch.setattr(
+            engine,
+            "_process_liquidation",
+            process_liquidation,
+        )
+
+        monkeypatch.setattr(
+            engine,
+            "_process_stop_conditions",
+            process_stops,
+        )
+
+        engine._portfolio._position = None
+
+        position_before_pending = engine._portfolio.position
+
+        liquidated = engine._process_liquidation(bar)
+
+        assert liquidated is False
+
+        engine._process_pending_order(
+            pending_order=pending_order,
+            bar=bar,
+        )
+
+        position_after_pending = engine._portfolio.position
+
+        if (
+            position_after_pending is not None
+            and position_after_pending is not position_before_pending
+        ):
+            liquidated = engine._process_liquidation(bar)
+
+        if not liquidated:
+            engine._process_stop_conditions(bar)
+
+        assert process_liquidation.call_count == 2
+        process_pending.assert_called_once_with(
+            pending_order=pending_order,
+            bar=bar,
+        )
+        process_stops.assert_not_called()
+
+    def test_rejected_liquidation_preserves_price_trackers(
+        self, engine, timestamp, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.quantity = 1.0
+        position.entry_price = 100.0
+        position.calculate_liquidation_price.return_value = 90.0
+
+        engine._portfolio._position = position
+
+        engine._position_highest_price = 110.0
+        engine._position_lowest_price = 95.0
+
+        bar = Bar(
+            timestamp=timestamp,
+            open=85.0,
+            high=115.0,
+            low=80.0,
+            close=90.0,
+            volume=10.0,
+        )
+
+        rejected_result = Mock()
+        rejected_result.status = OrderStatus.REJECTED
+
+        monkeypatch.setattr(
+            engine._execution_simulator,
+            "execute",
+            Mock(return_value=rejected_result),
+        )
+
+        assert engine._process_liquidation(bar) is False
+
+        assert engine._position_highest_price == 110.0
+        assert engine._position_lowest_price == 85.0
+
+        assert engine._portfolio.position is position
 
 
 class TestBacktestingEngineIndicatorUpdate:

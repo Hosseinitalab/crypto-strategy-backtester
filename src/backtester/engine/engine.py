@@ -28,6 +28,7 @@ from backtester.portfolio.base import BasePositionSizer
 from backtester.portfolio.models import (
     EquityPoint,
     ExitReason,
+    MarginMode,
     Trade,
     TradeCloseContext,
 )
@@ -79,6 +80,12 @@ class BacktestingEngine:
                     f"{expected_type.__name__}"
                 )
 
+        if config.margin_mode == MarginMode.CROSS:
+            raise NotImplementedError(
+                "Cross Margin mode is not supported yet. "
+                "Only Isolated Margin mode is currently available."
+            )
+
         self._strategy = strategy
         self._indicator_engine = indicator_engine
         self._execution_simulator = execution_simulator
@@ -101,6 +108,7 @@ class BacktestingEngine:
         bars: Iterable[Bar],
         cancel_event=None,
     ) -> BacktestResult:
+
         if self._has_run:
             raise InvalidStateError(
                 "BacktestingEngine has already been run"
@@ -135,12 +143,31 @@ class BacktestingEngine:
 
             last_bar = bar
 
-            self._process_pending_order(
-                pending_order=pending_order,
-                bar=bar,
-            )
 
-            self._process_stop_conditions(bar)
+            # Check whether the position that existed at the
+            # beginning of this bar must be liquidated.
+            liquidated = self._process_liquidation(bar)
+
+            if not liquidated:
+                position_before_pending = self._portfolio.position
+
+                self._process_pending_order(
+                    pending_order=pending_order,
+                    bar=bar,
+                )
+
+                position_after_pending = self._portfolio.position
+
+                # Check liquidation again if a new position was opened.
+                if (
+                    position_after_pending is not None
+                    and position_after_pending is not position_before_pending
+                ):
+                    liquidated = self._process_liquidation(bar)
+
+                if not liquidated:
+                    self._process_stop_conditions(bar)
+
 
             # Track the full bar range if the position is still open.
             if self._portfolio.position is not None:
@@ -919,6 +946,103 @@ class BacktestingEngine:
             timestamp=bar.timestamp,
         )
 
+    def _process_liquidation(self, bar: Bar) -> bool:
+        """Check and execute position liquidation."""
+
+        if not isinstance(bar, Bar):
+            raise TypeError("bar must be a Bar instance")
+
+        position = self._portfolio.position
+
+        if position is None:
+            return False
+
+        liquidation_price = position.calculate_liquidation_price(
+            maintenance_margin_rate=(
+                self._config.maintenance_margin_rate
+            ),
+            liquidation_fee_rate=(
+                self._config.liquidation_fee_rate
+            ),
+        )
+
+        # No liquidation is possible at this leverage.
+        if liquidation_price is None:
+            return False
+
+        # Determine whether liquidation has been triggered.
+        if position.side == PositionSide.LONG:
+            is_gap_exit = bar.open <= liquidation_price
+            is_liquidated = is_gap_exit or bar.low <= liquidation_price
+
+            order_side = OrderSide.SELL
+
+        else:
+            is_gap_exit = bar.open >= liquidation_price
+            is_liquidated = is_gap_exit or bar.high >= liquidation_price
+
+            order_side = OrderSide.BUY
+
+        if not is_liquidated:
+            return False
+
+        # A gap exit executes at the opening price.
+        # An intrabar exit executes at the liquidation price.
+        execution_price = (
+            bar.open if is_gap_exit else liquidation_price
+        )
+
+        # Update MAE/MFE using only the price range
+        # during which the position was exposed.
+        self._update_position_extremes(
+            bar,
+            include_bar_range=not is_gap_exit,
+        )
+
+        mae, mfe = self._calculate_mae_mfe()
+
+        # Create the opposite market order.
+        order = OrderFactory.create(
+            side=order_side,
+            quantity=position.quantity,
+        )
+
+        execution_result = self._execution_simulator.execute(
+            order=order,
+            market_price=execution_price,
+        )
+
+        # Keep the position open if execution is rejected.
+        if execution_result.status == OrderStatus.REJECTED:
+            self._rejected_orders.append(execution_result)
+            return False
+
+        exit_timestamp = (
+            bar.timestamp + self._config.bar_duration
+        )
+
+        context = TradeCloseContext(
+            exit_reason=ExitReason.LIQUIDATION,
+            exit_signal_timestamp=None,
+            mae=mae,
+            mfe=mfe,
+        )
+
+        self._portfolio.liquidate_position(
+            execution_result=execution_result,
+            exit_timestamp=exit_timestamp,
+            liquidation_fee_rate=(
+                self._config.liquidation_fee_rate
+            ),
+            context=context,
+        )
+
+        # Reset price trackers after successful liquidation.
+        self._position_highest_price = None
+        self._position_lowest_price = None
+
+        return True
+
     @staticmethod
     def _validate_quantity(quantity: float) -> None:
         """Validate a calculated position quantity."""
@@ -935,4 +1059,4 @@ class BacktestingEngine:
             raise ValueError(
                 "Position quantity must be finite and positive"
             )
-        
+

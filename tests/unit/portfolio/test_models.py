@@ -2,6 +2,7 @@ import pytest
 
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+from backtester.analytics import trade
 from backtester.core.signals import PositionSide
 from backtester.portfolio.models import (
     EquityPoint,
@@ -65,6 +66,34 @@ def test_trade_gross_pnl_for_long_position(long_trade):
 
 def test_trade_net_pnl(long_trade):
     assert long_trade.net_pnl == pytest.approx(8.99)
+
+
+def test_trade_net_pnl_includes_liquidation_fee():
+    trade = make_trade(
+        exit_reason=ExitReason.LIQUIDATION,
+        exit_signal_timestamp=None,
+        exit_price=49000.0,
+        liquidation_fee=0.25,
+    )
+
+    assert trade.gross_pnl == pytest.approx(-10.0)
+    assert trade.net_pnl == pytest.approx(-11.26)
+
+
+def test_trade_rejects_liquidation_fee_for_non_liquidation_trade():
+    with pytest.raises(
+        ValueError,
+        match="liquidation_fee and insurance_fund_loss",
+    ):
+        make_trade(liquidation_fee=0.25)
+
+
+def test_trade_liquidation_fields_default_to_zero():
+
+    trade = make_trade()
+
+    assert trade.liquidation_fee == 0.0
+    assert trade.insurance_fund_loss == 0.0
 
 
 def test_trade_duration(long_trade):
@@ -185,9 +214,15 @@ def test_trade_rejects_invalid_numeric_values(
         ("exit_commission", float("inf"), ValueError),
         ("entry_commission", True, TypeError),
         ("exit_commission", "0.5", TypeError),
+
+        ("liquidation_fee", -0.1, ValueError),
+        ("liquidation_fee", float("inf"), ValueError),
+        ("liquidation_fee", float("nan"), ValueError),
+        ("liquidation_fee", True, TypeError),
+        ("liquidation_fee", "0.5", TypeError),
     ],
 )
-def test_trade_rejects_invalid_commissions(
+def test_trade_rejects_invalid_fee_values(
     long_trade,
     field_name,
     invalid_value,
@@ -596,3 +631,53 @@ def test_signal_based_exit_reasons_reject_none_timestamp(exit_reason):
             mae=10.0,
             mfe=20.0,
         )
+
+
+def test_liquidation_loss_is_capped_at_position_margin():
+    trade = make_trade(
+        exit_reason=ExitReason.LIQUIDATION,
+        exit_signal_timestamp=None,
+        exit_price=1000.0,
+        liquidation_fee=0.25,
+        insurance_fund_loss=240.76,
+    )
+
+    assert trade.gross_pnl == pytest.approx(-490.0)
+    assert trade.insurance_fund_loss == pytest.approx(240.76)
+    assert trade.net_pnl == pytest.approx(-250.5)
+
+
+def test_liquidation_within_margin_has_no_insurance_fund_loss():
+    trade = make_trade(
+        exit_reason=ExitReason.LIQUIDATION,
+        exit_signal_timestamp=None,
+        exit_price=49000.0,
+        liquidation_fee=0.25,
+        insurance_fund_loss=0.0,
+    )
+
+    assert trade.gross_pnl == pytest.approx(-10.0)
+    assert trade.insurance_fund_loss == 0.0
+    assert trade.net_pnl == pytest.approx(-11.26)
+
+
+def test_liquidation_rejects_inconsistent_insurance_fund_loss():
+    with pytest.raises(
+        ValueError,
+        match="insurance_fund_loss is inconsistent",
+    ):
+        make_trade(
+            exit_reason=ExitReason.LIQUIDATION,
+            exit_signal_timestamp=None,
+            exit_price=1000.0,
+            liquidation_fee=0.25,
+            insurance_fund_loss=240.0,
+        )
+
+
+def test_non_liquidation_trade_rejects_insurance_fund_loss():
+    with pytest.raises(
+        ValueError,
+        match="liquidation_fee and insurance_fund_loss",
+    ):
+        make_trade(insurance_fund_loss=1.0)

@@ -346,3 +346,75 @@ def test_position_unrealized_pnl_overflow():
         match="Unrealized PnL calculation resulted in a non-finite value",
     ):
         position.calculate_unrealized_pnl(1e307)
+
+
+def test_long_liquidation_price(long_position):
+    price = long_position.calculate_liquidation_price(
+        maintenance_margin_rate=0.005,
+        liquidation_fee_rate=0.001,
+    )
+
+    expected = (
+        50000 * (1 - 1 / 2)
+    ) / (1 - 0.005 - 0.001)
+
+    assert price == pytest.approx(expected)
+
+
+def test_short_liquidation_price(short_position):
+    price = short_position.calculate_liquidation_price(
+        maintenance_margin_rate=0.005,
+        liquidation_fee_rate=0.001,
+    )
+
+    expected = (
+        50000 * (1 + 1 / 2)
+    ) / (1 + 0.005 + 0.001)
+
+    assert price == pytest.approx(expected)
+
+
+def test_liquidation_price_with_leverage_one(long_position):
+    values = {
+        "side": long_position.side,
+        "quantity": long_position.quantity,
+        "entry_price": long_position.entry_price,
+        "entry_timestamp": long_position.entry_timestamp,
+        "entry_signal_timestamp": long_position.entry_signal_timestamp,
+        "entry_requested_price": long_position.entry_requested_price,
+        "entry_slippage": long_position.entry_slippage,
+        "entry_commission": long_position.entry_commission,
+        "stop_loss": long_position.stop_loss,
+        "take_profit": long_position.take_profit,
+        "leverage": 1.0,
+    }
+
+    position = Position(**values)
+
+    assert position.calculate_liquidation_price(
+        0.005, 0.001
+    ) is None
+
+
+@pytest.mark.parametrize(
+    "maintenance_rate, fee_rate",
+    [
+        (-0.01, 0.001),
+        (0.005, -0.001),
+        (float("nan"), 0.001),
+        (0.005, float("inf")),
+        (0.5, 0.5),
+        (True, 0.001),
+        (0.005, "0.001"),
+    ],
+)
+def test_liquidation_price_rejects_invalid_rates(
+    long_position,
+    maintenance_rate,
+    fee_rate,
+):
+    with pytest.raises((TypeError, ValueError)):
+        long_position.calculate_liquidation_price(
+            maintenance_rate,
+            fee_rate,
+        )

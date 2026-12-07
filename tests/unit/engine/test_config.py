@@ -2,6 +2,8 @@ import pytest
 from dataclasses import FrozenInstanceError
 from datetime import timedelta
 from backtester.engine.config import BacktestConfig
+from backtester.portfolio.models import MarginMode
+
 
 
 class TestBacktestConfig:
@@ -97,6 +99,25 @@ class TestBacktestConfig:
         with pytest.raises(TypeError):
             BacktestConfig(group_id=123)
 
+    def test_default_margin_configuration(self):
+        config = BacktestConfig(group_id="BTCUSDT_1h")
+
+        assert config.margin_mode is MarginMode.ISOLATED
+        assert config.maintenance_margin_rate == 0.005
+        assert config.liquidation_fee_rate == 0.005
+
+    def test_custom_margin_configuration(self):
+        config = BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=MarginMode.CROSS,
+            maintenance_margin_rate=0.01,
+            liquidation_fee_rate=0.002,
+        )
+
+        assert config.margin_mode is MarginMode.CROSS
+        assert config.maintenance_margin_rate == 0.01
+        assert config.liquidation_fee_rate == 0.002
+
 
 @pytest.mark.parametrize(
     "value",
@@ -155,6 +176,8 @@ def test_custom_bar_duration():
         "risk_percentage",
         "commission_rate",
         "slippage_rate",
+        "maintenance_margin_rate",
+        "liquidation_fee_rate",
     ],
 )
 def test_extremely_large_integer_values_are_rejected(field):
@@ -194,4 +217,101 @@ def test_non_finite_values(field, value):
         BacktestConfig(
             group_id="BTCUSDT_1h",
             **{field: value},
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "isolated",
+        "cross",
+        None,
+        1,
+    ],
+)
+def test_invalid_margin_mode(value):
+    with pytest.raises(TypeError, match="must be a MarginMode"):
+        BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=value,
+        )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("maintenance_margin_rate", -0.01),
+        ("maintenance_margin_rate", 1),
+        ("liquidation_fee_rate", -0.01),
+        ("liquidation_fee_rate", 1),
+    ],
+)
+def test_invalid_liquidation_rates(field, value):
+    with pytest.raises(ValueError, match="must be between 0 and 1"):
+        BacktestConfig(
+            group_id="BTCUSDT_1h",
+            **{field: value},
+        )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("maintenance_margin_rate", True),
+        ("maintenance_margin_rate", "0.005"),
+        ("liquidation_fee_rate", False),
+        ("liquidation_fee_rate", None),
+    ],
+)
+def test_non_numeric_liquidation_rates(field, value):
+    with pytest.raises(TypeError, match="must be numeric"):
+        BacktestConfig(
+            group_id="BTCUSDT_1h",
+            **{field: value},
+        )
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "maintenance_margin_rate",
+        "liquidation_fee_rate",
+    ],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+    ],
+)
+def test_non_finite_liquidation_rates(field, value):
+    with pytest.raises(ValueError, match="must be finite"):
+        BacktestConfig(
+            group_id="BTCUSDT_1h",
+            **{field: value},
+        )
+
+
+@pytest.mark.parametrize(
+    "maintenance_rate,liquidation_rate",
+    [
+        (0.5, 0.5),
+        (0.7, 0.4),
+        (0.99, 0.01),
+    ],
+)
+def test_liquidation_rates_sum_must_be_less_than_one(
+    maintenance_rate,
+    liquidation_rate,
+):
+    with pytest.raises(
+        ValueError,
+        match="must be less than 1",
+    ):
+        BacktestConfig(
+            group_id="BTCUSDT_1h",
+            maintenance_margin_rate=maintenance_rate,
+            liquidation_fee_rate=liquidation_rate,
         )

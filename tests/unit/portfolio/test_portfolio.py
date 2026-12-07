@@ -18,7 +18,11 @@ from backtester.execution.models import (
     OrderStatus,
     OrderType,
 )
-from backtester.portfolio.models import EquityPoint, ExitReason
+from backtester.portfolio.models import (
+    EquityPoint,
+    ExitReason,
+    TradeCloseContext,
+)
 from backtester.portfolio.portfolio import Portfolio, TradeCloseContext
 from backtester.portfolio.position import Position
 
@@ -1165,3 +1169,366 @@ class TestPortfolioRecordEquity:
                 timestamp=timestamp,
                 current_price=10**1000,
             )
+
+
+class TestPortfolioLiquidatePosition:
+
+    EXIT_TIMESTAMP = datetime(
+        2026, 1, 1, 1, tzinfo=timezone.utc
+    )
+
+    @staticmethod
+    def create_open_position(
+        side=PositionSide.LONG,
+        leverage=2,
+        initial_balance=1000,
+    ):
+        portfolio = Portfolio(initial_balance=initial_balance)
+
+        entry_signal = TestPortfolioOpenPosition.create_signal(
+            side=side,
+            stop_loss=49000 if side == PositionSide.LONG else 51000,
+        )
+
+        entry_execution = (
+            TestPortfolioOpenPosition.create_execution_result(
+                side=side,
+                quantity=0.01,
+                executed_price=50000,
+                commission=0.5,
+            )
+        )
+
+        portfolio.open_position(
+            signal=entry_signal,
+            execution_result=entry_execution,
+            leverage=leverage,
+            entry_timestamp=TestPortfolioOpenPosition.ENTRY_TIMESTAMP,
+            entry_signal_timestamp=entry_signal.timestamp,
+        )
+
+        return portfolio
+
+    @staticmethod
+    def create_execution_result(
+        side=PositionSide.LONG,
+        quantity=0.01,
+        requested_price=40000,
+        executed_price=40000,
+        commission=0.4,
+        status=OrderStatus.FILLED,
+    ):
+        order_side = (
+            OrderSide.SELL
+            if side == PositionSide.LONG
+            else OrderSide.BUY
+        )
+
+        order = Order(
+            side=order_side,
+            order_type=OrderType.MARKET,
+            quantity=quantity,
+        )
+
+        return ExecutionResult(
+            order=order,
+            status=status,
+            requested_price=requested_price,
+            executed_price=(
+                executed_price
+                if status == OrderStatus.FILLED
+                else None
+            ),
+            commission=(
+                commission
+                if status == OrderStatus.FILLED
+                else 0.0
+            ),
+            slippage=(
+                abs(executed_price - requested_price) * quantity
+                if status == OrderStatus.FILLED
+                else 0.0
+            ),
+        )
+
+    @staticmethod
+    def create_context():
+        return TradeCloseContext(
+            exit_reason=ExitReason.LIQUIDATION,
+            exit_signal_timestamp=None,
+            mae=0.0,
+            mfe=0.0,
+        )
+
+    def test_liquidate_long_position(self):
+        portfolio = self.create_open_position()
+
+        execution = self.create_execution_result()
+
+        trade = portfolio.liquidate_position(
+            execution_result=execution,
+            exit_timestamp=self.EXIT_TIMESTAMP,
+            liquidation_fee_rate=0.001,
+            context=self.create_context(),
+        )
+
+        assert trade.side == PositionSide.LONG
+        assert trade.exit_reason == ExitReason.LIQUIDATION
+        assert trade.exit_price == pytest.approx(40000)
+
+        assert trade.gross_pnl == pytest.approx(-100)
+        assert trade.exit_commission == pytest.approx(0.4)
+        assert trade.liquidation_fee == pytest.approx(0.4)
+        assert trade.insurance_fund_loss == pytest.approx(0)
+
+        assert trade.net_pnl == pytest.approx(-101.3)
+
+        assert portfolio.position is None
+        assert portfolio.balance == pytest.approx(898.7)
+        assert portfolio.equity == pytest.approx(898.7)
+        assert portfolio.used_margin == 0
+        assert portfolio.free_margin == pytest.approx(898.7)
+
+        assert len(portfolio.trades) == 1
+        assert portfolio.trades[0] == trade
+
+    def test_liquidate_short_position(self):
+        portfolio = self.create_open_position(
+            side=PositionSide.SHORT,
+        )
+
+        execution = self.create_execution_result(
+            side=PositionSide.SHORT,
+            requested_price=60000,
+            executed_price=60000,
+            commission=0.6,
+        )
+
+        trade = portfolio.liquidate_position(
+            execution_result=execution,
+            exit_timestamp=self.EXIT_TIMESTAMP,
+            liquidation_fee_rate=0.001,
+            context=self.create_context(),
+        )
+
+        assert trade.side == PositionSide.SHORT
+        assert trade.gross_pnl == pytest.approx(-100)
+        assert trade.liquidation_fee == pytest.approx(0.6)
+        assert trade.insurance_fund_loss == pytest.approx(0)
+        assert trade.net_pnl == pytest.approx(-101.7)
+
+        assert portfolio.position is None
+        assert portfolio.balance == pytest.approx(898.3)
+
+    def test_liquidation_loss_is_capped_at_isolated_margin(self):
+        portfolio = self.create_open_position(
+            leverage=10,
+        )
+
+        execution = self.create_execution_result(
+            requested_price=1000,
+            executed_price=1000,
+            commission=0.01,
+        )
+
+        trade = portfolio.liquidate_position(
+            execution_result=execution,
+            exit_timestamp=self.EXIT_TIMESTAMP,
+            liquidation_fee_rate=0.001,
+            context=self.create_context(),
+        )
+
+        assert trade.margin == pytest.approx(50)
+        assert trade.gross_pnl == pytest.approx(-490)
+        assert trade.liquidation_fee == pytest.approx(0.01)
+
+        total_loss = 490 + 0.01 + 0.01
+
+        assert trade.insurance_fund_loss == pytest.approx(
+            total_loss - trade.margin
+        )
+        assert trade.net_pnl == pytest.approx(-50.5)
+
+        assert portfolio.position is None
+        assert portfolio.balance == pytest.approx(949.5)
+
+    def test_liquidation_fee_uses_actual_execution_price(self):
+        portfolio = self.create_open_position()
+
+        execution = self.create_execution_result(
+            requested_price=40000,
+            executed_price=39000,
+            commission=0.39,
+        )
+
+        trade = portfolio.liquidate_position(
+            execution_result=execution,
+            exit_timestamp=self.EXIT_TIMESTAMP,
+            liquidation_fee_rate=0.001,
+            context=self.create_context(),
+        )
+
+        assert trade.exit_price == pytest.approx(39000)
+        assert trade.liquidation_fee == pytest.approx(0.39)
+
+    def test_liquidation_requires_open_position(self):
+        portfolio = Portfolio(initial_balance=1000)
+
+        with pytest.raises(InvalidStateError):
+            portfolio.liquidate_position(
+                execution_result=self.create_execution_result(),
+                exit_timestamp=self.EXIT_TIMESTAMP,
+                liquidation_fee_rate=0.001,
+                context=self.create_context(),
+            )
+
+    def test_rejected_liquidation_execution_is_rejected(self):
+        portfolio = self.create_open_position()
+
+        execution = self.create_execution_result(
+            status=OrderStatus.REJECTED,
+        )
+
+        with pytest.raises(InvalidStateError):
+            portfolio.liquidate_position(
+                execution_result=execution,
+                exit_timestamp=self.EXIT_TIMESTAMP,
+                liquidation_fee_rate=0.001,
+                context=self.create_context(),
+            )
+
+        assert portfolio.position is not None
+        assert portfolio.balance == pytest.approx(999.5)
+        assert portfolio.trades == ()
+
+    def test_liquidation_execution_side_mismatch_is_rejected(self):
+        portfolio = self.create_open_position(
+            side=PositionSide.LONG,
+        )
+
+        execution = self.create_execution_result(
+            side=PositionSide.SHORT,
+        )
+
+        with pytest.raises(InvalidParameterError):
+            portfolio.liquidate_position(
+                execution_result=execution,
+                exit_timestamp=self.EXIT_TIMESTAMP,
+                liquidation_fee_rate=0.001,
+                context=self.create_context(),
+            )
+
+        assert portfolio.position is not None
+        assert portfolio.trades == ()
+
+    def test_liquidation_execution_quantity_mismatch_is_rejected(self):
+        portfolio = self.create_open_position()
+
+        execution = self.create_execution_result(
+            quantity=0.02,
+        )
+
+        with pytest.raises(InvalidParameterError):
+            portfolio.liquidate_position(
+                execution_result=execution,
+                exit_timestamp=self.EXIT_TIMESTAMP,
+                liquidation_fee_rate=0.001,
+                context=self.create_context(),
+            )
+
+        assert portfolio.position is not None
+        assert portfolio.trades == ()
+
+    @pytest.mark.parametrize(
+        "fee_rate",
+        [
+            -0.01,
+            1,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+            True,
+            "0.001",
+            None,
+        ],
+    )
+    def test_invalid_liquidation_fee_rate_is_rejected(
+        self,
+        fee_rate,
+    ):
+        portfolio = self.create_open_position()
+
+        with pytest.raises((TypeError, InvalidParameterError)):
+            portfolio.liquidate_position(
+                execution_result=self.create_execution_result(),
+                exit_timestamp=self.EXIT_TIMESTAMP,
+                liquidation_fee_rate=fee_rate,
+                context=self.create_context(),
+            )
+
+        assert portfolio.position is not None
+        assert portfolio.trades == ()
+
+    def test_non_liquidation_context_is_rejected(self):
+        portfolio = self.create_open_position()
+
+        context = TradeCloseContext(
+            exit_reason=ExitReason.STOP_LOSS,
+            exit_signal_timestamp=None,
+            mae=0.0,
+            mfe=0.0,
+        )
+
+        with pytest.raises(InvalidParameterError):
+            portfolio.liquidate_position(
+                execution_result=self.create_execution_result(),
+                exit_timestamp=self.EXIT_TIMESTAMP,
+                liquidation_fee_rate=0.001,
+                context=context,
+            )
+
+        assert portfolio.position is not None
+        assert portfolio.trades == ()
+
+    def test_liquidation_rejects_naive_exit_timestamp(self):
+        portfolio = self.create_open_position()
+
+        with pytest.raises(InvalidParameterError):
+            portfolio.liquidate_position(
+                execution_result=self.create_execution_result(),
+                exit_timestamp=datetime(2026, 1, 1, 1),
+                liquidation_fee_rate=0.001,
+                context=self.create_context(),
+            )
+
+        assert portfolio.position is not None
+        assert portfolio.trades == ()
+
+    def test_liquidation_rejects_exit_timestamp_before_entry(self):
+        portfolio = self.create_open_position()
+
+        with pytest.raises(InvalidParameterError):
+            portfolio.liquidate_position(
+                execution_result=self.create_execution_result(),
+                exit_timestamp=datetime(
+                    2026, 1, 1, 0, tzinfo=timezone.utc
+                ),
+                liquidation_fee_rate=0.001,
+                context=self.create_context(),
+            )
+
+        assert portfolio.position is not None
+        assert portfolio.trades == ()
+
+    def test_close_position_rejects_liquidation_context(self):
+        portfolio = self.create_open_position()
+
+        with pytest.raises(InvalidParameterError):
+            portfolio.close_position(
+                execution_result=self.create_execution_result(),
+                exit_timestamp=self.EXIT_TIMESTAMP,
+                context=self.create_context(),
+            )
+
+        assert portfolio.position is not None
+        assert portfolio.trades == ()

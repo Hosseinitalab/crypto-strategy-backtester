@@ -3,7 +3,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from numbers import Real
 from math import isclose, isfinite
-
 from backtester.core.signals import PositionSide
 
 
@@ -211,6 +210,90 @@ class Position:
         return self._validate_finite_result(
             result, "Margin"
         )
+
+    def calculate_liquidation_price(
+        self,
+        maintenance_margin_rate: float,
+        liquidation_fee_rate: float,
+    ) -> float | None:
+        """Calculate the estimated liquidation price.
+
+        The calculation assumes:
+        - Isolated margin.
+        - Initial margin = entry notional / leverage.
+        - Maintenance margin and liquidation fee are calculated
+          as percentages of the current position notional.
+
+        Returns None when leverage is 1 because no positive,
+        finite liquidation price exists under this model.
+        """
+
+        rates = {
+            "maintenance_margin_rate": maintenance_margin_rate,
+            "liquidation_fee_rate": liquidation_fee_rate,
+        }
+
+        for field_name, value in rates.items():
+            if isinstance(value, bool) or not isinstance(value, Real):
+                raise TypeError(
+                    f"{field_name} must be a real number"
+                )
+
+            try:
+                finite = isfinite(value)
+            except OverflowError:
+                finite = False
+
+            if not finite or value < 0:
+                raise ValueError(
+                    f"{field_name} must be finite and non-negative"
+                )
+
+        total_rate = (
+            maintenance_margin_rate + liquidation_fee_rate
+        )
+
+        if not isfinite(total_rate) or total_rate >= 1:
+            raise ValueError(
+                "The sum of maintenance margin and liquidation "
+                "fee rates must be less than 1"
+            )
+
+        if self.leverage == 1:
+            return None
+
+        try:
+            if self.side == PositionSide.LONG:
+                numerator = (
+                    self.entry_price
+                    * (1 - 1 / self.leverage)
+                )
+                denominator = 1 - total_rate
+
+            else:
+                numerator = (
+                    self.entry_price
+                    * (1 + 1 / self.leverage)
+                )
+                denominator = 1 + total_rate
+
+            result = numerator / denominator
+
+        except OverflowError as exc:
+            raise ValueError(
+                "Liquidation price calculation overflowed"
+            ) from exc
+
+        result = self._validate_finite_result(
+            result, "Liquidation price"
+        )
+
+        if result <= 0:
+            raise ValueError(
+                "Liquidation price must be greater than zero"
+            )
+
+        return result
 
     def calculate_unrealized_pnl(self, current_price: float) -> float:
         if isinstance(current_price, bool) or not isinstance(

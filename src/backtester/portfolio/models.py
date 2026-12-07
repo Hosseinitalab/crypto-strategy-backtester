@@ -22,6 +22,12 @@ class ExitReason(Enum):
     TAKE_PROFIT = "take_profit"
     STRATEGY_SIGNAL = "strategy_signal"
     REVERSAL = "reversal"
+    LIQUIDATION = "liquidation"
+
+
+class MarginMode(Enum):
+    ISOLATED = "isolated"
+    CROSS = "cross"
 
 
 @dataclass(frozen=True)
@@ -113,6 +119,9 @@ class Trade:
 
     mae: float
     mfe: float
+
+    liquidation_fee: float = 0.0
+    insurance_fund_loss: float = 0.0
 
     def __post_init__(self) -> None:
         # Validate trade ID
@@ -243,6 +252,8 @@ class Trade:
             "exit_slippage",
             "entry_commission",
             "exit_commission",
+            "liquidation_fee",
+            "insurance_fund_loss",
             "mae",
             "mfe",
         )
@@ -358,6 +369,56 @@ class Trade:
                 "margin must equal quantity * entry_price / leverage"
             )
 
+
+        # Validate liquidation accounting
+        if self.exit_reason != ExitReason.LIQUIDATION:
+            if (
+                self.liquidation_fee != 0
+                or self.insurance_fund_loss != 0
+            ):
+                raise ValueError(
+                    "liquidation_fee and insurance_fund_loss "
+                    "must be zero for non-liquidation trades"
+                )
+
+        else:
+            try:
+                total_liquidation_loss = max(
+                    0.0,
+                    -self.gross_pnl
+                    + self.exit_commission
+                    + self.liquidation_fee,
+                )
+
+                expected_insurance_fund_loss = max(
+                    0.0,
+                    total_liquidation_loss - self.margin,
+                )
+
+            except OverflowError:
+                raise ValueError(
+                    "Liquidation accounting calculation "
+                    "resulted in a non-finite value"
+                ) from None
+
+            if not _is_finite(expected_insurance_fund_loss):
+                raise ValueError(
+                    "Liquidation accounting calculation "
+                    "resulted in a non-finite value"
+                )
+
+            if not isclose(
+                self.insurance_fund_loss,
+                expected_insurance_fund_loss,
+                rel_tol=1e-9,
+                abs_tol=1e-9,
+            ):
+                raise ValueError(
+                    "insurance_fund_loss is inconsistent "
+                    "with the liquidation loss and margin"
+                )
+
+
     @property
     def gross_pnl(self) -> float:
         try:
@@ -387,11 +448,30 @@ class Trade:
     @property
     def net_pnl(self) -> float:
         try:
-            result = (
-                self.gross_pnl
-                - self.entry_commission
-                - self.exit_commission
-            )
+            if self.exit_reason == ExitReason.LIQUIDATION:
+                total_liquidation_loss = (
+                    -self.gross_pnl
+                    + self.exit_commission
+                    + self.liquidation_fee
+                )
+
+                trader_loss = min(
+                    self.margin,
+                    max(0.0, total_liquidation_loss),
+                )
+
+                result = (
+                    -trader_loss
+                    - self.entry_commission
+                )
+
+            else:
+                result = (
+                    self.gross_pnl
+                    - self.entry_commission
+                    - self.exit_commission
+                )
+
         except OverflowError:
             raise ValueError(
                 "net_pnl calculation resulted in a non-finite value"

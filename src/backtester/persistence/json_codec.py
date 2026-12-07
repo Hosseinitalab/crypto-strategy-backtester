@@ -40,6 +40,7 @@ from backtester.portfolio.models import (
     EquityPoint,
     TradeCloseContext,
     ExitReason,
+    MarginMode,
 )
 from backtester.portfolio.position import Position
 from backtester.data.models import (
@@ -81,6 +82,7 @@ _TYPE_REGISTRY = {
         EquityPoint,
         TradeCloseContext,
         ExitReason,
+        MarginMode,
         Position,
         MarketDataRequest,
         MarketDataInfo,

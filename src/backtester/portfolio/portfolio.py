@@ -15,8 +15,9 @@ from backtester.execution.models import (
 )
 from backtester.portfolio.models import (
     EquityPoint,
+    ExitReason,
     Trade,
-    TradeCloseContext
+    TradeCloseContext,
 )
 from backtester.portfolio.position import Position
 
@@ -208,7 +209,7 @@ class Portfolio:
         )
 
         if new_free_margin < 0:
-            
+
             raise InvalidStateError(
                 "Insufficient free margin to open the position"
             )
@@ -227,6 +228,7 @@ class Portfolio:
         exit_timestamp: datetime,
         context: TradeCloseContext,
     ) -> Trade:
+
         # Validate portfolio state.
         if self._position is None:
             raise InvalidStateError(
@@ -248,6 +250,11 @@ class Portfolio:
         if not isinstance(context, TradeCloseContext):
             raise TypeError(
                 "context must be a TradeCloseContext"
+            )
+
+        if context.exit_reason == ExitReason.LIQUIDATION:
+            raise InvalidParameterError(
+                "Liquidation must be processed through liquidate_position"
             )
 
         # Validate exit timestamp.
@@ -331,6 +338,194 @@ class Portfolio:
             margin=position.margin,
             mae=context.mae,
             mfe=context.mfe,
+        )
+
+        # Register the completed trade before committing portfolio state.
+        self._trades.append(trade)
+
+        # Commit the new state.
+        self._balance = new_balance
+        self._position = None
+
+        self._unrealized_pnl = 0.0
+        self._equity = new_balance
+        self._used_margin = 0.0
+        self._free_margin = new_balance
+
+        return trade
+
+    def liquidate_position(
+        self,
+        execution_result: ExecutionResult,
+        exit_timestamp: datetime,
+        liquidation_fee_rate: float,
+        context: TradeCloseContext,
+    ) -> Trade:
+        # Validate portfolio state.
+        if self._position is None:
+            raise InvalidStateError(
+                "Cannot liquidate a position when no position is open"
+            )
+
+        # Validate execution result.
+        if not isinstance(execution_result, ExecutionResult):
+            raise TypeError(
+                "execution_result must be an ExecutionResult"
+            )
+
+        if execution_result.status != OrderStatus.FILLED:
+            raise InvalidStateError(
+                "Cannot liquidate a position with an unfilled order"
+            )
+
+        # Validate close context.
+        if not isinstance(context, TradeCloseContext):
+            raise TypeError(
+                "context must be a TradeCloseContext"
+            )
+
+        if context.exit_reason != ExitReason.LIQUIDATION:
+            raise InvalidParameterError(
+                "Liquidation requires an LIQUIDATION exit reason"
+            )
+
+        # Validate exit timestamp.
+        if not isinstance(exit_timestamp, datetime):
+            raise TypeError("exit_timestamp must be a datetime")
+
+        if (
+            exit_timestamp.tzinfo is None
+            or exit_timestamp.utcoffset() is None
+        ):
+            raise InvalidParameterError(
+                "exit_timestamp must be timezone-aware"
+            )
+
+        position = self._position
+
+        if exit_timestamp <= position.entry_timestamp:
+            raise InvalidParameterError(
+                "exit_timestamp must be later than entry_timestamp"
+            )
+
+        # Validate liquidation fee rate.
+        if isinstance(liquidation_fee_rate, bool) or not isinstance(
+            liquidation_fee_rate, Real
+        ):
+            raise TypeError(
+                "liquidation_fee_rate must be a real number"
+            )
+
+        if (
+            not _is_finite(liquidation_fee_rate)
+            or liquidation_fee_rate < 0
+            or liquidation_fee_rate >= 1
+        ):
+            raise InvalidParameterError(
+                "liquidation_fee_rate must be finite and in [0, 1)"
+            )
+
+        # Validate execution order.
+        expected_order_side = (
+            OrderSide.SELL
+            if position.side == PositionSide.LONG
+            else OrderSide.BUY
+        )
+
+        if execution_result.order.side != expected_order_side:
+            raise InvalidParameterError(
+                "Execution order side does not match closing direction"
+            )
+
+        if execution_result.order.quantity != position.quantity:
+            raise InvalidParameterError(
+                "Execution quantity must match position quantity"
+            )
+
+        # Extract execution information.
+        exit_price = execution_result.executed_price
+        exit_requested_price = execution_result.requested_price
+        exit_slippage = execution_result.slippage
+        exit_commission = execution_result.commission
+
+        # Calculate realized PnL using the actual execution price.
+        gross_pnl = position.calculate_unrealized_pnl(exit_price)
+
+        gross_pnl = self._validate_finite_result(
+            gross_pnl, "Gross PnL"
+        )
+
+        # Calculate liquidation fee using actual exit notional.
+        liquidation_fee = (
+            position.quantity
+            * exit_price
+            * liquidation_fee_rate
+        )
+
+        liquidation_fee = self._validate_finite_result(
+            liquidation_fee, "Liquidation fee"
+        )
+
+        # Calculate total liquidation loss and its allocation.
+        total_liquidation_loss = (
+            -gross_pnl
+            + exit_commission
+            + liquidation_fee
+        )
+
+        total_liquidation_loss = self._validate_finite_result(
+            total_liquidation_loss,
+            "Total liquidation loss",
+        )
+
+        total_liquidation_loss = max(
+            0.0,
+            total_liquidation_loss,
+        )
+
+        trader_liquidation_loss = min(
+            position.margin,
+            total_liquidation_loss,
+        )
+
+        insurance_fund_loss = max(
+            0.0,
+            total_liquidation_loss - position.margin,
+        )
+
+        # Only the trader's capped loss is deducted from the balance.
+        new_balance = self._balance - trader_liquidation_loss
+
+        new_balance = self._validate_finite_result(
+            new_balance, "Balance"
+        )
+
+        # Build the completed trade before modifying portfolio state.
+        trade = Trade(
+            trade_id=uuid4(),
+            side=position.side,
+            quantity=position.quantity,
+            entry_price=position.entry_price,
+            exit_price=exit_price,
+            entry_timestamp=position.entry_timestamp,
+            exit_timestamp=exit_timestamp,
+            entry_signal_timestamp=position.entry_signal_timestamp,
+            exit_signal_timestamp=None,
+            exit_reason=ExitReason.LIQUIDATION,
+            initial_stop_loss=position.stop_loss,
+            initial_take_profit=position.take_profit,
+            entry_requested_price=position.entry_requested_price,
+            exit_requested_price=exit_requested_price,
+            entry_slippage=position.entry_slippage,
+            exit_slippage=exit_slippage,
+            entry_commission=position.entry_commission,
+            exit_commission=exit_commission,
+            leverage=position.leverage,
+            margin=position.margin,
+            mae=context.mae,
+            mfe=context.mfe,
+            liquidation_fee=liquidation_fee,
+            insurance_fund_loss=insurance_fund_loss,
         )
 
         # Register the completed trade before committing portfolio state.
