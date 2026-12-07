@@ -2,11 +2,8 @@
 from datetime import datetime, timezone
 
 import pytest
-
-from backtester.core.signals import Signal, SignalType, PositionSide
 from backtester.execution.factory import OrderFactory
 from backtester.execution.models import (
-    Order,
     OrderSide,
     OrderType,
 )
@@ -18,71 +15,44 @@ def timestamp():
 
 
 @pytest.mark.parametrize(
-    ("position_side", "expected_order_side"),
+    ("side", "expected_side"),
     [
-        (PositionSide.LONG, OrderSide.BUY),
-        (PositionSide.SHORT, OrderSide.SELL),
+        (OrderSide.BUY, OrderSide.BUY),
+        (OrderSide.SELL, OrderSide.SELL),
     ],
 )
-def test_create_entry_order(
-    timestamp,
-    position_side,
-    expected_order_side,
-):
-    signal = Signal(
-        signal_type=SignalType.ENTRY,
-        side=position_side,
-        timestamp=timestamp,
-        price=100.0,
-    )
-
+def test_create_order(side, expected_side):
     order = OrderFactory.create(
-        signal=signal,
+        side=side,
         quantity=2.0,
     )
 
-    assert isinstance(order, Order)
-    assert order.side == expected_order_side
-    assert order.order_type == OrderType.MARKET
+    assert order.side == expected_side
     assert order.quantity == 2.0
-
-
-def test_exit_signal_cannot_create_order(timestamp):
-    signal = Signal(
-        signal_type=SignalType.EXIT,
-        side=PositionSide.LONG,
-        timestamp=timestamp,
-        price=100.0,
-    )
-
-    with pytest.raises(ValueError):
-        OrderFactory.create(signal=signal, quantity=2.0)
-
-
-def test_invalid_signal_type():
-    with pytest.raises(TypeError):
-        OrderFactory.create(
-            signal="invalid",
-            quantity=2.0,
-        )
+    assert order.order_type == OrderType.MARKET
 
 
 @pytest.mark.parametrize(
     "quantity",
     [0, -1, float("inf"), float("-inf"), float("nan")],
 )
-def test_invalid_quantity(timestamp, quantity):
-    signal = Signal(
-        signal_type=SignalType.ENTRY,
-        side=PositionSide.LONG,
-        timestamp=timestamp,
-        price=100.0,
-    )
-
+def test_invalid_quantity(quantity):
     with pytest.raises(ValueError):
         OrderFactory.create(
-            signal=signal,
+            side=OrderSide.BUY,
             quantity=quantity,
+        )
+
+
+@pytest.mark.parametrize(
+    "side",
+    ["BUY", "SELL", None, 1],
+)
+def test_invalid_order_side(side):
+    with pytest.raises((TypeError, ValueError)):
+        OrderFactory.create(
+            side=side,
+            quantity=2.0,
         )
 
 
@@ -90,16 +60,9 @@ def test_invalid_quantity(timestamp, quantity):
     "quantity",
     [True, "2", None],
 )
-def test_non_numeric_quantity(timestamp, quantity):
-    signal = Signal(
-        signal_type=SignalType.ENTRY,
-        side=PositionSide.LONG,
-        timestamp=timestamp,
-        price=100.0,
-    )
-
+def test_non_numeric_quantity(quantity):
     with pytest.raises(TypeError):
         OrderFactory.create(
-            signal=signal,
+            side=OrderSide.BUY,
             quantity=quantity,
         )

@@ -1,4 +1,5 @@
 import math
+from numbers import Real
 from collections.abc import Mapping
 
 from backtester.core.signals import PositionSide
@@ -136,8 +137,15 @@ class ATRStopLossProvider(BaseStopLossProvider):
 
         atr_value = atr_output.value
 
-        if atr_value <= 0:
-            raise ValueError("ATR value must be positive.")
+        if (
+            isinstance(atr_value, bool)
+            or not isinstance(atr_value, Real)
+            or not _is_finite(atr_value)
+            or atr_value <= 0
+        ):
+            raise ValueError(
+                "ATR value must be a finite positive number."
+            )
 
         distance = atr_value * self._multiplier
 

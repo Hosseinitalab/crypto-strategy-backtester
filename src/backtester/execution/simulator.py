@@ -100,12 +100,9 @@ class ExecutionSimulator:
             raise ValueError(
                 "Calculated commission must be finite and non-negative"
             )
-        
+
         if not _is_finite(slippage):
             raise ValueError("Calculated slippage must be finite")
-
-        if not _is_finite(commission) or commission < 0:
-            raise ValueError("Calculated commission must be finite and non-negative")
 
         return ExecutionResult(
             order=order,

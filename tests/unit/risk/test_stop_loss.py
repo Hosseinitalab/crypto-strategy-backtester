@@ -1,5 +1,4 @@
 import pytest
-
 from backtester.core.signals import PositionSide
 from backtester.indicators.models import SingleValueOutput
 from backtester.risk import (

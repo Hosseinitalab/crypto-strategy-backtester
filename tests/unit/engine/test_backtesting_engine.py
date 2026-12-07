@@ -204,7 +204,9 @@ class TestBacktestingEngineInitialization:
             ),
             context=TradeCloseContext(
                 exit_reason=ExitReason.STRATEGY_SIGNAL,
-                exit_signal_timestamp=entry_signal.timestamp,
+                exit_signal_timestamp=datetime(
+                    2025, 1, 1, 1, 30, tzinfo=timezone.utc
+                ),
                 mae=0.0,
                 mfe=0.0,
             ),
@@ -256,7 +258,9 @@ class TestBacktestingEngineInitialization:
             ),
             context=TradeCloseContext(
                 exit_reason=ExitReason.STRATEGY_SIGNAL,
-                exit_signal_timestamp=signal.timestamp,
+                exit_signal_timestamp=datetime(
+                    2025, 1, 1, 1, 30, tzinfo=timezone.utc
+                ),
                 mae=0.0,
                 mfe=0.0,
             ),
@@ -2089,6 +2093,7 @@ class TestBacktestingEngineReversalProcessing:
 
         def close_order(**kwargs):
             calls.append(("close", kwargs))
+            return Mock()
 
         def open_order(**kwargs):
             calls.append(("open", kwargs))
@@ -2786,5 +2791,3 @@ class TestBacktestingEngineMAEMFE:
         assert engine._position_lowest_price == pytest.approx(
             engine._portfolio.position.entry_price
         )
-
-

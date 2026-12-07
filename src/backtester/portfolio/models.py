@@ -165,13 +165,16 @@ class Trade:
                 "entry_signal_timestamp cannot be later than entry_timestamp"
             )
 
-        if (
-            self.exit_signal_timestamp is not None
-            and self.exit_signal_timestamp > self.exit_timestamp
-        ):
-            raise ValueError(
-                "exit_signal_timestamp cannot be later than exit_timestamp"
-            )
+        if self.exit_signal_timestamp is not None:
+            if self.exit_signal_timestamp < self.entry_timestamp:
+                raise ValueError(
+                    "exit_signal_timestamp cannot be earlier than entry_timestamp"
+                )
+
+            if self.exit_signal_timestamp > self.exit_timestamp:
+                raise ValueError(
+                    "exit_signal_timestamp cannot be later than exit_timestamp"
+                )
 
         # Validate ExitReason
         if not isinstance(self.exit_reason, ExitReason):
@@ -187,7 +190,10 @@ class Trade:
                 f"{self.exit_reason.name} requires an exit_signal_timestamp"
             )
 
-        if not requires_signal_timestamp and self.exit_signal_timestamp is not None:
+        if (
+            not requires_signal_timestamp
+            and self.exit_signal_timestamp is not None
+        ):
             raise ValueError(
                 f"{self.exit_reason.name} must not have an exit_signal_timestamp"
             )
@@ -253,6 +259,7 @@ class Trade:
                 raise ValueError(
                     f"{field_name} must be finite and non-negative"
                 )
+
         # Validate entry slippage
         expected_entry_slippage = (
             abs(self.entry_price - self.entry_requested_price)

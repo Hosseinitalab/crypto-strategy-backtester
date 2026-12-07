@@ -1,31 +1,39 @@
 from collections.abc import Iterable
-from datetime import timedelta, datetime, timezone
-from backtester.data.models import Bar
-from backtester.core.exceptions import DataSequenceError
-from backtester.core.exceptions import InvalidStateError
-from backtester.engine.config import BacktestConfig
-from backtester.execution.simulator import ExecutionSimulator
-from backtester.indicators.engine import IndicatorEngine
-from backtester.portfolio.base import BasePositionSizer
-from backtester.portfolio.portfolio import Portfolio
-from backtester.risk.base import BaseStopLossProvider
-from backtester.strategies.base import BaseStrategy
 from dataclasses import replace
-from backtester.core.signals import Signal
-from backtester.core.signals import PositionSide, SignalType
-from backtester.execution.models import Order, OrderSide, OrderType
-from backtester.data.models import Bar, MarketDataInfo
+from datetime import datetime, timedelta, timezone
+from itertools import chain
+from math import isfinite
+from numbers import Real
 from uuid import uuid4
+
+from backtester.core.exceptions import DataSequenceError, InvalidStateError
+from backtester.core.signals import PositionSide, Signal, SignalType
+from backtester.data.models import Bar, MarketDataInfo
+from backtester.engine.config import BacktestConfig
 from backtester.engine.models import (
     BacktestMetadata,
     BacktestResult,
     OrderAction,
     PendingOrder,
 )
-from backtester.portfolio.models import EquityPoint, ExitReason, TradeCloseContext
-from itertools import chain
-from math import isfinite
-from numbers import Real
+from backtester.execution.factory import OrderFactory
+from backtester.execution.models import (
+    ExecutionResult,
+    OrderSide,
+    OrderStatus,
+)
+from backtester.execution.simulator import ExecutionSimulator
+from backtester.indicators.engine import IndicatorEngine
+from backtester.portfolio.base import BasePositionSizer
+from backtester.portfolio.models import (
+    EquityPoint,
+    ExitReason,
+    Trade,
+    TradeCloseContext,
+)
+from backtester.portfolio.portfolio import Portfolio
+from backtester.risk.base import BaseStopLossProvider
+from backtester.strategies.base import BaseStrategy
 
 
 class BacktestingEngine:
@@ -86,6 +94,7 @@ class BacktestingEngine:
         self._market_data = market_data
         self._position_highest_price: float | None = None
         self._position_lowest_price: float | None = None
+        self._rejected_orders: list[ExecutionResult] = []
 
     def run(
         self,
@@ -179,6 +188,7 @@ class BacktestingEngine:
             trades=self._portfolio.trades,
             equity_curve=self._portfolio.equity_curve,
             unfilled_orders=unfilled_orders,
+            rejected_orders=tuple(self._rejected_orders),
             metadata=metadata,
         )
 
@@ -387,11 +397,9 @@ class BacktestingEngine:
 
         self._validate_quantity(quantity)
 
-
         # Create and execute the market order.
-        order = Order(
+        order = OrderFactory.create(
             side=order_side,
-            order_type=OrderType.MARKET,
             quantity=quantity,
         )
 
@@ -400,7 +408,12 @@ class BacktestingEngine:
             market_price=market_price,
         )
 
-        # Open the position in the portfolio.
+        # Handle rejected execution.
+        if execution_result.status == OrderStatus.REJECTED:
+            self._rejected_orders.append(execution_result)
+            return execution_result
+
+        # Open the position only after successful execution.
         self._portfolio.open_position(
             signal=execution_signal,
             execution_result=execution_result,
@@ -420,7 +433,7 @@ class BacktestingEngine:
         market_price: float,
         timestamp: datetime,
         context: TradeCloseContext,
-    ):
+    ) -> Trade | None:
         """Execute a pending exit order at the current market price."""
 
         if not isinstance(pending_order, PendingOrder):
@@ -460,9 +473,8 @@ class BacktestingEngine:
         else:
             order_side = OrderSide.BUY
 
-        order = Order(
+        order = OrderFactory.create(
             side=order_side,
-            order_type=OrderType.MARKET,
             quantity=position.quantity,
         )
 
@@ -471,6 +483,12 @@ class BacktestingEngine:
             market_price=market_price,
         )
 
+        # Handle rejected execution.
+        if execution_result.status == OrderStatus.REJECTED:
+            self._rejected_orders.append(execution_result)
+            return None
+
+        # Close the position only after successful execution.
         trade = self._portfolio.close_position(
             execution_result=execution_result,
             exit_timestamp=timestamp,
@@ -884,12 +902,16 @@ class BacktestingEngine:
             mfe=mfe,
         )
 
-        self._execute_close_order(
+        closed_trade = self._execute_close_order(
             pending_order=close_order,
             market_price=bar.open,
             timestamp=bar.timestamp,
             context=context,
         )
+
+        # Do not open the opposite position if closing was rejected.
+        if closed_trade is None:
+            return
 
         self._execute_open_order(
             pending_order=pending_order,

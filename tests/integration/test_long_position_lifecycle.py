@@ -58,7 +58,11 @@ def test_open_long_position_integration():
 
     # Act: create and execute the entry order
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -136,7 +140,11 @@ def test_long_position_equity_updates_after_price_change():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -211,7 +219,11 @@ def test_close_long_position_and_realize_profit():
     )
 
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -364,7 +376,11 @@ def test_equity_curve_records_open_and_closed_position():
 
     # Open position
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -532,7 +548,11 @@ def test_short_position_lifecycle():
 
     # Open SHORT position
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -634,9 +654,6 @@ def test_short_position_lifecycle():
     )
 
     assert len(portfolio.trades) == 1
-
-    trade = portfolio.trades[0]
-
     assert trade.side == PositionSide.SHORT
     assert trade.gross_pnl == pytest.approx(gross_pnl)
     assert trade.net_pnl == pytest.approx(
@@ -705,7 +722,7 @@ def test_rejected_entry_order_does_not_change_portfolio():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=OrderSide.BUY,
         quantity=10.0,
     )
 
@@ -768,7 +785,11 @@ def test_rejected_exit_order_preserves_open_position():
     )
 
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -796,7 +817,7 @@ def test_rejected_exit_order_preserves_open_position():
     unrealized_pnl_before = portfolio.unrealized_pnl
 
     exit_order = Order(
-        side=OrderSide.BUY,
+        side=OrderSide.SELL,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -838,7 +859,7 @@ def test_rejected_exit_order_preserves_open_position():
     assert len(portfolio.trades) == 0
 
     assert portfolio.unrealized_pnl == pytest.approx(
-    unrealized_pnl_before
+        unrealized_pnl_before
     )
     assert len(portfolio.equity_curve) == equity_curve_length_before
 
@@ -867,7 +888,11 @@ def test_open_position_rejected_when_free_margin_is_insufficient():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -978,7 +1003,11 @@ def test_open_second_position_rejected():
     )
 
     first_order = OrderFactory.create(
-        signal=first_signal,
+        side=(
+            OrderSide.BUY
+            if first_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1013,7 +1042,11 @@ def test_open_second_position_rejected():
     )
 
     second_order = OrderFactory.create(
-        signal=second_signal,
+        side=(
+            OrderSide.BUY
+            if second_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1063,7 +1096,11 @@ def test_long_position_rejected_when_stop_loss_is_above_entry_price():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1113,7 +1150,11 @@ def test_short_position_rejected_when_stop_loss_is_below_entry_price():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1164,7 +1205,11 @@ def test_long_position_rejected_when_take_profit_is_below_entry_price():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1215,7 +1260,11 @@ def test_short_position_rejected_when_take_profit_is_above_entry_price():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1264,7 +1313,11 @@ def test_long_position_rejected_when_stop_loss_equals_entry_price():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1313,7 +1366,11 @@ def test_short_position_rejected_when_stop_loss_equals_entry_price():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1364,7 +1421,11 @@ def test_long_position_rejected_when_take_profit_equals_entry_price():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1415,7 +1476,11 @@ def test_short_position_rejected_when_take_profit_equals_entry_price():
     )
 
     order = OrderFactory.create(
-        signal=signal,
+        side=(
+            OrderSide.BUY
+            if signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1463,7 +1528,11 @@ def test_close_position_with_invalid_timestamp_preserves_portfolio_state():
     )
 
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1489,7 +1558,7 @@ def test_close_position_with_invalid_timestamp_preserves_portfolio_state():
     original_equity_curve_length = len(portfolio.equity_curve)
 
     exit_order = Order(
-        side=OrderSide.BUY,
+        side=OrderSide.SELL,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -1519,7 +1588,7 @@ def test_close_position_with_invalid_timestamp_preserves_portfolio_state():
     assert len(portfolio.trades) == 0
 
     assert portfolio.unrealized_pnl == pytest.approx(
-    original_unrealized_pnl
+        original_unrealized_pnl
     )
     assert len(portfolio.equity_curve) == original_equity_curve_length
 
@@ -1546,7 +1615,11 @@ def test_close_position_with_earlier_timestamp_preserves_portfolio_state():
     )
 
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1572,7 +1645,7 @@ def test_close_position_with_earlier_timestamp_preserves_portfolio_state():
     original_equity_curve_length = len(portfolio.equity_curve)
 
     exit_order = Order(
-        side=OrderSide.BUY,
+        side=OrderSide.SELL,
         order_type=OrderType.MARKET,
         quantity=quantity,
     )
@@ -1601,7 +1674,7 @@ def test_close_position_with_earlier_timestamp_preserves_portfolio_state():
     assert portfolio.free_margin == pytest.approx(original_free_margin)
     assert len(portfolio.trades) == 0
     assert portfolio.unrealized_pnl == pytest.approx(
-    original_unrealized_pnl
+        original_unrealized_pnl
     )
     assert len(portfolio.equity_curve) == original_equity_curve_length
 
@@ -1629,7 +1702,7 @@ def test_close_position_rejected_when_exit_quantity_does_not_match():
     )
 
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=OrderSide.BUY,
         quantity=entry_quantity,
     )
 
@@ -1655,7 +1728,7 @@ def test_close_position_rejected_when_exit_quantity_does_not_match():
     original_equity_curve_length = len(portfolio.equity_curve)
 
     exit_order = Order(
-        side=OrderSide.BUY,
+        side=OrderSide.SELL,
         order_type=OrderType.MARKET,
         quantity=exit_quantity,
     )
@@ -1711,7 +1784,11 @@ def test_close_long_position_rejected_when_exit_order_has_wrong_side():
     )
 
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1736,7 +1813,7 @@ def test_close_long_position_rejected_when_exit_order_has_wrong_side():
     original_unrealized_pnl = portfolio.unrealized_pnl
     original_equity_curve_length = len(portfolio.equity_curve)
 
-    # Incorrect side: LONG instead of SHORT
+    # Incorrect side: BUY instead of SELL for closing a LONG position.
     exit_order = Order(
         side=OrderSide.BUY,
         order_type=OrderType.MARKET,
@@ -1767,7 +1844,7 @@ def test_close_long_position_rejected_when_exit_order_has_wrong_side():
     assert portfolio.free_margin == pytest.approx(original_free_margin)
     assert len(portfolio.trades) == 0
     assert portfolio.unrealized_pnl == pytest.approx(
-    original_unrealized_pnl
+        original_unrealized_pnl
     )
     assert len(portfolio.equity_curve) == original_equity_curve_length
 
@@ -1794,7 +1871,11 @@ def test_close_short_position_rejected_when_exit_order_has_wrong_side():
     )
 
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -1819,7 +1900,7 @@ def test_close_short_position_rejected_when_exit_order_has_wrong_side():
     original_unrealized_pnl = portfolio.unrealized_pnl
     original_equity_curve_length = len(portfolio.equity_curve)
 
-    # Incorrect side: SHORT instead of LONG
+    # Incorrect side: SELL instead of BUY for closing a SHORT position.
     exit_order = Order(
         side=OrderSide.SELL,
         order_type=OrderType.MARKET,
@@ -1850,7 +1931,7 @@ def test_close_short_position_rejected_when_exit_order_has_wrong_side():
     assert portfolio.free_margin == pytest.approx(original_free_margin)
     assert len(portfolio.trades) == 0
     assert portfolio.unrealized_pnl == pytest.approx(
-    original_unrealized_pnl
+        original_unrealized_pnl
     )
     assert len(portfolio.equity_curve) == original_equity_curve_length
 
@@ -1889,7 +1970,11 @@ def test_close_long_position_and_realize_loss():
 
     # Open LONG position
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -2035,7 +2120,11 @@ def test_close_short_position_and_realize_loss():
 
     # Open SHORT position
     entry_order = OrderFactory.create(
-        signal=entry_signal,
+        side=(
+            OrderSide.BUY
+            if entry_signal.side == PositionSide.LONG
+            else OrderSide.SELL
+        ),
         quantity=quantity,
     )
 
@@ -2144,5 +2233,3 @@ def test_close_short_position_and_realize_loss():
     assert trade.margin == pytest.approx(
         quantity * entry_price / leverage
     )
-
-

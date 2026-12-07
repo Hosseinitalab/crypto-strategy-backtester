@@ -10,6 +10,7 @@ from backtester.data.models import MarketDataInfo
 from backtester.engine.config import BacktestConfig
 from backtester.portfolio.models import EquityPoint, Trade
 from backtester.portfolio.position import Position
+from backtester.execution.models import ExecutionResult
 
 
 class OrderAction(Enum):
@@ -111,12 +112,14 @@ class BacktestMetadata:
         }
 
         for field_name, items in collections.items():
+
             if not isinstance(items, tuple):
                 raise TypeError(f"{field_name} must be a tuple")
 
             keys = []
 
             for item in items:
+
                 if not isinstance(item, tuple) or len(item) != 2:
                     raise TypeError(
                         f"Each item in {field_name} must be a key-value tuple"
@@ -179,10 +182,11 @@ class BacktestResult:
     trades: tuple[Trade, ...]
     equity_curve: tuple[EquityPoint, ...]
     unfilled_orders: tuple[PendingOrder, ...]
+
     metadata: BacktestMetadata
+    rejected_orders: tuple[ExecutionResult, ...] = ()
 
     def __post_init__(self) -> None:
-
         numeric_fields = (
             "initial_balance",
             "final_balance",
@@ -222,6 +226,7 @@ class BacktestResult:
             "trades": (self.trades, Trade),
             "equity_curve": (self.equity_curve, EquityPoint),
             "unfilled_orders": (self.unfilled_orders, PendingOrder),
+            "rejected_orders": (self.rejected_orders, ExecutionResult),
         }
 
         for field_name, (items, expected_type) in collections.items():

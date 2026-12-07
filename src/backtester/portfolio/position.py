@@ -1,8 +1,8 @@
 
 from dataclasses import dataclass
 from datetime import datetime
-from math import isfinite
 from numbers import Real
+from math import isclose, isfinite
 
 from backtester.core.signals import PositionSide
 
@@ -144,6 +144,33 @@ class Position:
                 raise ValueError(
                     "SHORT take_profit must be below entry_price"
                 )
+
+        # Validate entry slippage consistency.
+        try:
+            expected_entry_slippage = (
+                abs(self.entry_price - self.entry_requested_price)
+                * self.quantity
+            )
+        except OverflowError:
+            raise ValueError(
+                "Entry slippage calculation resulted in overflow"
+            ) from None
+
+        if not isfinite(expected_entry_slippage):
+            raise ValueError(
+                "Entry slippage calculation resulted in a non-finite value"
+            )
+
+        if not isclose(
+            self.entry_slippage,
+            expected_entry_slippage,
+            rel_tol=1e-9,
+            abs_tol=1e-9,
+        ):
+            raise ValueError(
+                "entry_slippage must equal "
+                "abs(entry_price - entry_requested_price) * quantity"
+            )
 
     @staticmethod
     def _validate_finite_result(value: float, name: str) -> float:
