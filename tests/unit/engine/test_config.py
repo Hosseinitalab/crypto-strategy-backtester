@@ -1,6 +1,7 @@
 import pytest
 from dataclasses import FrozenInstanceError
 from datetime import timedelta
+
 from backtester.engine.config import BacktestConfig
 from backtester.portfolio.models import MarginMode
 
@@ -117,6 +118,79 @@ class TestBacktestConfig:
         assert config.margin_mode is MarginMode.CROSS
         assert config.maintenance_margin_rate == 0.01
         assert config.liquidation_fee_rate == 0.002
+
+    def test_default_cross_margin_allocation(self):
+        config = BacktestConfig(group_id="BTCUSDT_1h")
+
+        assert config.initial_cross_margin_allocation == 0.0
+
+    def test_custom_cross_margin_allocation(self):
+        config = BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=MarginMode.CROSS,
+            initial_balance=10_000,
+            initial_cross_margin_allocation=3_000,
+        )
+
+        assert config.initial_cross_margin_allocation == 3_000
+
+    @pytest.mark.parametrize(
+        "allocation",
+        [
+            -1,
+            -100,
+            10_001,
+            20_000,
+        ],
+    )
+    def test_invalid_cross_margin_allocation(self, allocation):
+        with pytest.raises(ValueError):
+            BacktestConfig(
+                group_id="BTCUSDT_1h",
+                margin_mode=MarginMode.CROSS,
+                initial_balance=10_000,
+                initial_cross_margin_allocation=allocation,
+            )
+
+    @pytest.mark.parametrize(
+        "allocation",
+        [
+            True,
+            False,
+            "3000",
+            None,
+        ],
+    )
+    def test_non_numeric_cross_margin_allocation(self, allocation):
+        with pytest.raises(TypeError):
+            BacktestConfig(
+                group_id="BTCUSDT_1h",
+                margin_mode=MarginMode.CROSS,
+                initial_cross_margin_allocation=allocation,
+            )
+
+    @pytest.mark.parametrize(
+        "allocation",
+        [
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+        ],
+    )
+    def test_non_finite_cross_margin_allocation(self, allocation):
+        with pytest.raises(ValueError):
+            BacktestConfig(
+                group_id="BTCUSDT_1h",
+                margin_mode=MarginMode.CROSS,
+                initial_cross_margin_allocation=allocation,
+            )
+
+    def test_cross_allocation_cannot_be_used_in_isolated_mode(self):
+        with pytest.raises(ValueError, match="must be zero"):
+            BacktestConfig(
+                group_id="BTCUSDT_1h",
+                initial_cross_margin_allocation=1_000,
+            )
 
 
 @pytest.mark.parametrize(
@@ -315,3 +389,96 @@ def test_liquidation_rates_sum_must_be_less_than_one(
             maintenance_margin_rate=maintenance_rate,
             liquidation_fee_rate=liquidation_rate,
         )
+
+
+class TestWithdrawalConfig:
+
+    def test_default_withdrawal_settings(self):
+        config = BacktestConfig(group_id="test")
+
+        assert config.withdrawal_policy == "conservative"
+        assert config.withdrawal_safety_buffer_mode == "fixed"
+        assert config.withdrawal_safety_buffer_value == 0.0
+
+    @pytest.mark.parametrize(
+        "policy",
+        ["conservative", "maintenance_only"],
+    )
+    def test_accepts_valid_withdrawal_policy(self, policy):
+        config = BacktestConfig(
+            group_id="test",
+            withdrawal_policy=policy,
+        )
+
+        assert config.withdrawal_policy == policy
+
+    @pytest.mark.parametrize(
+        "policy",
+        ["invalid", "", None],
+    )
+    def test_rejects_invalid_withdrawal_policy(self, policy):
+        with pytest.raises((TypeError, ValueError)):
+            BacktestConfig(
+                group_id="test",
+                withdrawal_policy=policy,
+            )
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["fixed", "percentage"],
+    )
+    def test_accepts_valid_safety_buffer_mode(self, mode):
+        config = BacktestConfig(
+            group_id="test",
+            withdrawal_safety_buffer_mode=mode,
+        )
+
+        assert config.withdrawal_safety_buffer_mode == mode
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["invalid", "", None],
+    )
+    def test_rejects_invalid_safety_buffer_mode(self, mode):
+        with pytest.raises((TypeError, ValueError)):
+            BacktestConfig(
+                group_id="test",
+                withdrawal_safety_buffer_mode=mode,
+            )
+
+    @pytest.mark.parametrize(
+        "value",
+        [-1.0, float("inf"), float("nan"), True],
+    )
+    def test_rejects_invalid_safety_buffer_value(self, value):
+        with pytest.raises((TypeError, ValueError)):
+            BacktestConfig(
+                group_id="test",
+                withdrawal_safety_buffer_value=value,
+            )
+
+    def test_accepts_fixed_safety_buffer(self):
+        config = BacktestConfig(
+            group_id="test",
+            withdrawal_safety_buffer_mode="fixed",
+            withdrawal_safety_buffer_value=100.0,
+        )
+
+        assert config.withdrawal_safety_buffer_value == 100.0
+
+    def test_accepts_percentage_safety_buffer(self):
+        config = BacktestConfig(
+            group_id="test",
+            withdrawal_safety_buffer_mode="percentage",
+            withdrawal_safety_buffer_value=0.10,
+        )
+
+        assert config.withdrawal_safety_buffer_value == 0.10
+
+    def test_rejects_percentage_safety_buffer_equal_to_one(self):
+        with pytest.raises(ValueError):
+            BacktestConfig(
+                group_id="test",
+                withdrawal_safety_buffer_mode="percentage",
+                withdrawal_safety_buffer_value=1.0,
+            )

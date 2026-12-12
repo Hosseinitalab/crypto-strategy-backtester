@@ -222,10 +222,11 @@ class Position:
         - Isolated margin.
         - Initial margin = entry notional / leverage.
         - Maintenance margin and liquidation fee are calculated
-          as percentages of the current position notional.
+        as percentages of the current position notional.
 
-        Returns None when leverage is 1 because no positive,
-        finite liquidation price exists under this model.
+        Returns None for a LONG position with leverage 1,
+        because no positive, finite liquidation price exists
+        under this model.
         """
 
         rates = {
@@ -259,7 +260,10 @@ class Position:
                 "fee rates must be less than 1"
             )
 
-        if self.leverage == 1:
+        if (
+            self.leverage == 1
+            and self.side == PositionSide.LONG
+        ):
             return None
 
         try:

@@ -15,10 +15,17 @@ from backtester.execution.models import Order, OrderSide, OrderType
 from datetime import timedelta
 from backtester.core.exceptions import DataSequenceError
 from backtester.data.models import Bar, MarketDataInfo
-from backtester.engine.models import OrderAction, PendingOrder
 from backtester.execution.models import OrderStatus
 from backtester.portfolio.models import EquityPoint
 from backtester.portfolio.position import Position
+from backtester.portfolio.sizing import RiskBasedPositionSizer
+from backtester.portfolio.account_margin_engine import AccountMarginEngine
+from backtester.portfolio.withdrawal_policy_factory import WithdrawalPolicyFactory
+from backtester.engine.models import (
+    LiquidationStatus,
+    OrderAction,
+    PendingOrder,
+)
 from backtester.portfolio.models import (
     ExitReason,
     MarginMode,
@@ -74,7 +81,7 @@ class TestBacktestingEngineInitialization:
         assert engine._has_run is False
         assert engine._market_data is dependencies["market_data"]
 
-    def test_cross_margin_mode_raises_not_implemented_error(
+    def test_cross_margin_mode_requires_cross_portfolio_services(
         self, dependencies
     ):
         dependencies["config"] = BacktestConfig(
@@ -83,10 +90,54 @@ class TestBacktestingEngineInitialization:
         )
 
         with pytest.raises(
-            NotImplementedError,
-            match="Cross Margin mode is not supported yet",
+            InvalidStateError,
+            match="Cross Margin mode requires Cross Margin Portfolio services",
         ):
             BacktestingEngine(**dependencies)
+
+    def test_validate_initial_cross_margin_portfolio(self, dependencies):
+        config = BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=MarginMode.CROSS,
+            initial_cross_margin_allocation=3_000.0,
+        )
+
+        dependencies["config"] = config
+
+        dependencies["execution_simulator"] = ExecutionSimulator(
+            commission_rate=config.commission_rate,
+            slippage_rate=config.slippage_rate,
+        )
+
+        dependencies["portfolio"] = Portfolio(
+            initial_balance=config.initial_balance,
+            initial_cross_margin_allocation=(
+                config.initial_cross_margin_allocation
+            ),
+            account_margin_engine=AccountMarginEngine(
+                maintenance_margin_rate=config.maintenance_margin_rate,
+                liquidation_fee_rate=config.liquidation_fee_rate,
+            ),
+            withdrawal_policy=WithdrawalPolicyFactory.create(
+                config.withdrawal_policy
+            ),
+            withdrawal_safety_buffer_mode=(
+                config.withdrawal_safety_buffer_mode
+            ),
+            withdrawal_safety_buffer_value=(
+                config.withdrawal_safety_buffer_value
+            ),
+        )
+
+        engine = object.__new__(BacktestingEngine)
+        engine._portfolio = dependencies["portfolio"]
+        engine._config = dependencies["config"]
+
+        engine._validate_initial_portfolio()
+
+        assert engine._portfolio.balance == 10_000.0
+        assert engine._portfolio.collateral_pool.balance == 3_000.0
+        assert engine._portfolio.unallocated_balance == 7_000.0
 
     @pytest.mark.parametrize(
         "dependency",
@@ -256,6 +307,214 @@ class TestBacktestingEngineInitialization:
                 market_data=dependencies["market_data"],
             )
 
+    @pytest.mark.parametrize(
+        ("attribute", "value", "error_message"),
+        [
+            (
+                "_equity",
+                9_990.0,
+                "Portfolio equity is not in its initial state",
+            ),
+            (
+                "_free_margin",
+                9_990.0,
+                "Portfolio free margin is not in its initial state",
+            ),
+            (
+                "_used_margin",
+                10.0,
+                "Portfolio used margin must be zero",
+            ),
+            (
+                "_unrealized_pnl",
+                10.0,
+                "Portfolio unrealized PnL must be zero",
+            ),
+        ],
+    )
+    def test_portfolio_with_invalid_initial_metrics_raises_invalid_state(
+        self,
+        dependencies,
+        attribute,
+        value,
+        error_message,
+    ):
+        portfolio = dependencies["portfolio"]
+        setattr(portfolio, attribute, value)
+
+        with pytest.raises(InvalidStateError, match=error_message):
+            BacktestingEngine(**dependencies)
+
+    def test_cross_config_with_isolated_portfolio_raises_invalid_state(
+        self, dependencies
+    ):
+        dependencies["config"] = BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=MarginMode.CROSS,
+        )
+
+        engine = object.__new__(BacktestingEngine)
+        engine._portfolio = dependencies["portfolio"]
+        engine._config = dependencies["config"]
+
+        with pytest.raises(
+            InvalidStateError,
+            match="Cross Margin mode requires Cross Margin Portfolio services",
+        ):
+            engine._validate_initial_portfolio()
+
+    def test_isolated_config_with_cross_portfolio_raises_invalid_state(
+        self, dependencies
+    ):
+        config = dependencies["config"]
+
+        dependencies["portfolio"] = Portfolio(
+            initial_balance=config.initial_balance,
+            initial_cross_margin_allocation=3_000.0,
+            account_margin_engine=AccountMarginEngine(
+                maintenance_margin_rate=config.maintenance_margin_rate,
+                liquidation_fee_rate=config.liquidation_fee_rate,
+            ),
+            withdrawal_policy=WithdrawalPolicyFactory.create(
+                config.withdrawal_policy
+            ),
+            withdrawal_safety_buffer_mode=(
+                config.withdrawal_safety_buffer_mode
+            ),
+            withdrawal_safety_buffer_value=(
+                config.withdrawal_safety_buffer_value
+            ),
+        )
+
+        engine = object.__new__(BacktestingEngine)
+        engine._portfolio = dependencies["portfolio"]
+        engine._config = config
+
+        with pytest.raises(
+            InvalidStateError,
+            match="Isolated Margin mode cannot use Cross Margin Portfolio services",
+        ):
+            engine._validate_initial_portfolio()
+
+    def test_cross_margin_pool_with_changed_balance_raises_invalid_state(
+        self, dependencies
+    ):
+        config = BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=MarginMode.CROSS,
+            initial_cross_margin_allocation=3_000.0,
+        )
+
+        dependencies["config"] = config
+        dependencies["portfolio"] = Portfolio(
+            initial_balance=config.initial_balance,
+            initial_cross_margin_allocation=(
+                config.initial_cross_margin_allocation
+            ),
+            account_margin_engine=AccountMarginEngine(
+                maintenance_margin_rate=config.maintenance_margin_rate,
+                liquidation_fee_rate=config.liquidation_fee_rate,
+            ),
+            withdrawal_policy=WithdrawalPolicyFactory.create(
+                config.withdrawal_policy
+            ),
+            withdrawal_safety_buffer_mode=(
+                config.withdrawal_safety_buffer_mode
+            ),
+            withdrawal_safety_buffer_value=(
+                config.withdrawal_safety_buffer_value
+            ),
+        )
+
+        dependencies["portfolio"].collateral_pool._balance -= 10.0
+
+        engine = object.__new__(BacktestingEngine)
+        engine._portfolio = dependencies["portfolio"]
+        engine._config = config
+
+        with pytest.raises(
+            InvalidStateError,
+            match="Cross Margin account balance is not in its initial state",
+        ):
+            engine._validate_initial_portfolio()
+
+    @pytest.mark.parametrize(
+        ("snapshot_changes", "error_message"),
+        [
+            (
+                {"equity": 2_990.0},
+                "Cross Margin account equity is not in its initial state",
+            ),
+            (
+                {"free_margin": 2_990.0},
+                "Cross Margin account free margin is not in its initial state",
+            ),
+            (
+                {"unrealized_pnl": 10.0},
+                "Cross Margin account metrics are not in their initial state",
+            ),
+        ],
+    )
+    def test_cross_margin_with_invalid_initial_snapshot_raises_invalid_state(
+        self,
+        dependencies,
+        monkeypatch,
+        snapshot_changes,
+        error_message,
+    ):
+        config = BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=MarginMode.CROSS,
+            initial_cross_margin_allocation=3_000.0,
+        )
+
+        portfolio = Portfolio(
+            initial_balance=config.initial_balance,
+            initial_cross_margin_allocation=(
+                config.initial_cross_margin_allocation
+            ),
+            account_margin_engine=AccountMarginEngine(
+                maintenance_margin_rate=config.maintenance_margin_rate,
+                liquidation_fee_rate=config.liquidation_fee_rate,
+            ),
+            withdrawal_policy=WithdrawalPolicyFactory.create(
+                config.withdrawal_policy
+            ),
+            withdrawal_safety_buffer_mode=(
+                config.withdrawal_safety_buffer_mode
+            ),
+            withdrawal_safety_buffer_value=(
+                config.withdrawal_safety_buffer_value
+            ),
+        )
+
+        snapshot = Mock(
+            equity=3_000.0,
+            free_margin=3_000.0,
+            unrealized_pnl=0.0,
+            used_margin=0.0,
+            maintenance_margin=0.0,
+            liquidation_fee_reserve=0.0,
+            liquidation_price=None,
+            market_price=None,
+        )
+
+        for attribute, value in snapshot_changes.items():
+            setattr(snapshot, attribute, value)
+
+        monkeypatch.setattr(
+            portfolio.account_margin_engine,
+            "calculate_snapshot",
+            Mock(return_value=snapshot),
+        )
+
+        engine = object.__new__(BacktestingEngine)
+        engine._portfolio = portfolio
+        engine._config = config
+
+        with pytest.raises(InvalidStateError, match=error_message):
+            engine._validate_initial_portfolio()
+
 
 class TestBacktestingEngineBarValidation:
 
@@ -371,6 +630,39 @@ class TestBacktestingEngineOpenOrder:
         return engine
 
     @pytest.fixture
+    def cross_engine(self, engine):
+        config = BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=MarginMode.CROSS,
+            initial_cross_margin_allocation=3_000.0,
+        )
+
+        portfolio = Portfolio(
+            initial_balance=config.initial_balance,
+            initial_cross_margin_allocation=(
+                config.initial_cross_margin_allocation
+            ),
+            account_margin_engine=AccountMarginEngine(
+                maintenance_margin_rate=config.maintenance_margin_rate,
+                liquidation_fee_rate=config.liquidation_fee_rate,
+            ),
+            withdrawal_policy=WithdrawalPolicyFactory.create(
+                config.withdrawal_policy
+            ),
+            withdrawal_safety_buffer_mode=(
+                config.withdrawal_safety_buffer_mode
+            ),
+            withdrawal_safety_buffer_value=(
+                config.withdrawal_safety_buffer_value
+            ),
+        )
+
+        engine._config = config
+        engine._portfolio = portfolio
+
+        return engine
+
+    @pytest.fixture
     def timestamp(self):
         return datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
 
@@ -439,6 +731,41 @@ class TestBacktestingEngineOpenOrder:
         assert position.entry_price == result.executed_price
         assert position.stop_loss == 105
         assert position.take_profit == 90
+
+    def test_rejected_open_order_does_not_open_position(
+        self,
+        engine,
+        long_signal,
+        timestamp,
+        monkeypatch,
+    ):
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        rejected_result = Mock(status=OrderStatus.REJECTED)
+
+        execute = Mock(return_value=rejected_result)
+        monkeypatch.setattr(
+            engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        result = engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100,
+            timestamp=timestamp,
+        )
+
+        assert result is rejected_result
+        assert engine._portfolio.position is None
+        assert engine._portfolio.trades == ()
+        assert engine._rejected_orders == [rejected_result]
+
+        execute.assert_called_once()
 
     def test_open_order_requires_open_action(
         self, engine, long_signal, timestamp
@@ -564,6 +891,155 @@ class TestBacktestingEngineOpenOrder:
             commission_rate=0.001,
         )
 
+    def test_cross_position_sizer_uses_cross_account_equity(
+        self, cross_engine, long_signal, timestamp
+    ):
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        cross_engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100,
+            timestamp=timestamp,
+        )
+
+        cross_engine._position_sizer.calculate_quantity.assert_called_once_with(
+            equity=3_000.0,
+            risk_percentage=cross_engine._config.risk_percentage,
+            entry_price=100.1,
+            stop_loss=95,
+            commission_rate=cross_engine._config.commission_rate,
+        )
+
+    def test_cross_max_quantity_uses_free_margin(
+        self, cross_engine, long_signal, timestamp
+    ):
+        pending_order = PendingOrder(
+            signal=long_signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        # Preserve the real snapshot calculation for position opening.
+        original_calculate_snapshot = (
+            cross_engine._portfolio.account_margin_engine.calculate_snapshot
+        )
+
+        # Simulate an account with different equity and free margin.
+        cross_engine._portfolio.account_margin_engine.calculate_snapshot = Mock(
+            side_effect=lambda **kwargs: (
+                Mock(equity=3_000.0, free_margin=1_500.0)
+                if kwargs["position"] is None
+                else original_calculate_snapshot(**kwargs)
+            )
+        )
+
+        # Ensure risk-based quantity does not become the limiting factor.
+        cross_engine._position_sizer.calculate_quantity.return_value = 1_000_000.0
+
+        cross_engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100,
+            timestamp=timestamp,
+        )
+
+        estimated_entry_price = 100.1
+        leverage = cross_engine._config.long_leverage
+        commission_rate = cross_engine._config.commission_rate
+        margin_safety_factor = 0.99
+
+        cost_per_unit = (
+            estimated_entry_price / leverage
+            + estimated_entry_price * commission_rate
+        )
+
+        expected_quantity = (
+            1_500.0 * margin_safety_factor
+        ) / cost_per_unit
+
+        assert cross_engine._portfolio.position is not None
+        assert cross_engine._portfolio.position.quantity == pytest.approx(
+            expected_quantity
+        )
+
+    def test_cross_position_sizing_uses_pool_equity_not_total_balance(
+        self, dependencies, long_signal, timestamp
+    ):
+        def execute_open_order(total_balance, pool_allocation):
+            config = BacktestConfig(
+                group_id="BTCUSDT_1h",
+                margin_mode=MarginMode.CROSS,
+                initial_balance=total_balance,
+                initial_cross_margin_allocation=pool_allocation,
+            )
+
+            portfolio = Portfolio(
+                initial_balance=config.initial_balance,
+                initial_cross_margin_allocation=(
+                    config.initial_cross_margin_allocation
+                ),
+                account_margin_engine=AccountMarginEngine(
+                    maintenance_margin_rate=config.maintenance_margin_rate,
+                    liquidation_fee_rate=config.liquidation_fee_rate,
+                ),
+                withdrawal_policy=WithdrawalPolicyFactory.create(
+                    config.withdrawal_policy
+                ),
+                withdrawal_safety_buffer_mode=(
+                    config.withdrawal_safety_buffer_mode
+                ),
+                withdrawal_safety_buffer_value=(
+                    config.withdrawal_safety_buffer_value
+                ),
+            )
+
+            engine_dependencies = dependencies.copy()
+            engine_dependencies.update({
+                "config": config,
+                "portfolio": portfolio,
+                "position_sizer": RiskBasedPositionSizer(),
+            })
+
+            engine = BacktestingEngine(**engine_dependencies)
+
+            pending_order = PendingOrder(
+                signal=long_signal,
+                created_at=timestamp,
+                action=OrderAction.OPEN,
+            )
+
+            engine._execute_open_order(
+                pending_order=pending_order,
+                market_price=100,
+                timestamp=timestamp,
+            )
+
+            return engine._portfolio.position.quantity
+
+        baseline_quantity = execute_open_order(
+            total_balance=10_000.0,
+            pool_allocation=3_000.0,
+        )
+
+        increased_unallocated_quantity = execute_open_order(
+            total_balance=11_000.0,
+            pool_allocation=3_000.0,
+        )
+
+        increased_pool_quantity = execute_open_order(
+            total_balance=10_000.0,
+            pool_allocation=4_000.0,
+        )
+
+        assert increased_unallocated_quantity == pytest.approx(
+            baseline_quantity
+        )
+
+        assert increased_pool_quantity > baseline_quantity
+
     @pytest.mark.parametrize("invalid_quantity", [0, -1, float("nan"), float("inf")])
     def test_invalid_position_quantity_does_not_open_position(
         self, engine, long_signal, timestamp, invalid_quantity
@@ -608,6 +1084,19 @@ class TestBacktestingEngineOpenOrder:
 
         assert engine._portfolio.position is None
 
+    def test_open_order_rejects_invalid_pending_order_type(
+        self, engine, timestamp
+    ):
+        with pytest.raises(
+            TypeError,
+            match="pending_order must be a PendingOrder",
+        ):
+            engine._execute_open_order(
+                pending_order=object(),
+                market_price=100,
+                timestamp=timestamp,
+            )
+
 
 class TestBacktestingEngineCloseOrder:
 
@@ -628,6 +1117,72 @@ class TestBacktestingEngineCloseOrder:
             mae=0.0,
             mfe=0.0,
         )
+
+    def test_close_order_rejects_invalid_pending_order_type(
+        self, engine, timestamp
+    ):
+        with pytest.raises(
+            TypeError,
+            match="pending_order must be a PendingOrder",
+        ):
+            engine._execute_close_order(
+                pending_order=object(),
+                market_price=110,
+                timestamp=timestamp,
+                context=object(),
+            )
+
+    def test_close_order_rejects_mismatched_timestamp(
+        self, engine, timestamp
+    ):
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=timestamp,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        with pytest.raises(
+            InvalidStateError,
+            match="Order execution timestamp must match created_at",
+        ):
+            engine._execute_close_order(
+                pending_order=pending_order,
+                market_price=110,
+                timestamp=timestamp + timedelta(hours=1),
+                context=self.create_close_context(signal),
+            )
+
+    def test_close_order_rejects_invalid_context(
+        self, engine, timestamp
+    ):
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=timestamp,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        with pytest.raises(
+            TypeError,
+            match="context must be a TradeCloseContext",
+        ):
+            engine._execute_close_order(
+                pending_order=pending_order,
+                market_price=110,
+                timestamp=timestamp,
+                context=object(),
+            )
 
     def open_position(self, engine, side, timestamp):
         if side == PositionSide.LONG:
@@ -714,6 +1269,75 @@ class TestBacktestingEngineCloseOrder:
         assert trade.exit_price == pytest.approx(90.09)
         assert engine._portfolio.position is None
         assert len(engine._portfolio.trades) == 1
+
+    def test_rejected_close_order_keeps_position_open(
+        self,
+        engine,
+        timestamp,
+        monkeypatch,
+    ):
+
+        self.open_position(
+            engine,
+            PositionSide.LONG,
+            timestamp,
+        )
+
+        position = engine._portfolio.position
+
+        highest_price = 115.0
+        lowest_price = 95.0
+
+        engine._position_highest_price = highest_price
+        engine._position_lowest_price = lowest_price
+
+        exit_timestamp = timestamp + timedelta(hours=1)
+
+        signal = Signal(
+            signal_type=SignalType.EXIT,
+            side=PositionSide.LONG,
+            timestamp=timestamp,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=exit_timestamp,
+            action=OrderAction.CLOSE,
+        )
+
+        rejected_result = Mock(status=OrderStatus.REJECTED)
+
+        execute = Mock(return_value=rejected_result)
+        monkeypatch.setattr(
+            engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        close_position = Mock()
+        monkeypatch.setattr(
+            engine._portfolio,
+            "close_position",
+            close_position,
+        )
+
+        result = engine._execute_close_order(
+            pending_order=pending_order,
+            market_price=110,
+            timestamp=exit_timestamp,
+            context=self.create_close_context(signal),
+        )
+
+        assert result is None
+        assert engine._portfolio.position is position
+        assert engine._portfolio.trades == ()
+        assert engine._rejected_orders == [rejected_result]
+
+        assert engine._position_highest_price == highest_price
+        assert engine._position_lowest_price == lowest_price
+
+        execute.assert_called_once()
+        close_position.assert_not_called()
 
     def test_close_requires_close_action(self, engine, timestamp):
         signal = Signal(
@@ -907,6 +1531,22 @@ class TestBacktestingEngineStopConditions:
 
         assert engine._check_stop_conditions(bar) is None
 
+    def test_rejects_invalid_bar_type(self, engine):
+        with pytest.raises(
+            TypeError,
+            match="bar must be a Bar instance",
+        ):
+            engine._check_stop_conditions(object())
+
+    def test_process_stop_conditions_rejects_invalid_bar_type(
+        self, engine
+    ):
+        with pytest.raises(
+            TypeError,
+            match="bar must be a Bar instance",
+        ):
+            engine._process_stop_conditions(object())
+
 
 class TestBacktestingEngineRun:
 
@@ -964,6 +1604,29 @@ class TestBacktestingEngineRun:
             match="already been run",
         ):
             engine.run(sample_bars)
+
+    def test_run_raises_interrupted_error_when_cancelled(
+        self, engine, sample_bars
+    ):
+        from threading import Event
+        from unittest.mock import Mock
+
+        cancel_event = Event()
+        cancel_event.set()
+
+        process_liquidation = Mock()
+        engine._process_liquidation = process_liquidation
+
+        with pytest.raises(
+            InterruptedError,
+            match="Backtest cancelled by user",
+        ):
+            engine.run(
+                sample_bars,
+                cancel_event=cancel_event,
+            )
+
+        process_liquidation.assert_not_called()
 
     def test_run_processes_bar_in_correct_order(
         self,
@@ -1068,7 +1731,11 @@ class TestBacktestingEngineRun:
         # Second bar: successful liquidation.
         # Third bar: no liquidation.
         engine._process_liquidation = Mock(
-            side_effect=[False, True, False]
+            side_effect=[
+                LiquidationStatus.NOT_TRIGGERED,
+                LiquidationStatus.EXECUTED,
+                LiquidationStatus.NOT_TRIGGERED,
+            ]
         )
 
         process_pending_order = Mock()
@@ -1099,6 +1766,163 @@ class TestBacktestingEngineRun:
         assert process_stop_conditions.call_args_list == [
             call(sample_bars[0]),
             call(third_bar),
+        ]
+
+    def test_rejected_liquidation_skips_pending_order_and_stop_processing(
+        self, engine, sample_bars
+    ):
+        from unittest.mock import Mock, call
+
+        third_bar = Bar(
+            timestamp=sample_bars[-1].timestamp + timedelta(hours=1),
+            open=106,
+            high=110,
+            low=104,
+            close=108,
+            volume=15,
+        )
+
+        bars = [*sample_bars, third_bar]
+
+        # First bar: no liquidation.
+        # Second bar: liquidation triggered but rejected.
+        # Third bar: no liquidation.
+        engine._process_liquidation = Mock(
+            side_effect=[
+                LiquidationStatus.NOT_TRIGGERED,
+                LiquidationStatus.REJECTED,
+                LiquidationStatus.NOT_TRIGGERED,
+            ]
+        )
+
+        process_pending_order = Mock()
+        engine._process_pending_order = process_pending_order
+
+        process_stop_conditions = Mock()
+        engine._process_stop_conditions = process_stop_conditions
+
+        pending_order = Mock()
+
+        engine._create_pending_order = Mock(
+            side_effect=[pending_order, None, None]
+        )
+
+        engine._indicator_engine.update.return_value = {}
+        engine._strategy.on_bar.return_value = None
+
+        engine.run(bars)
+
+        # Pending orders must be skipped on the rejected
+        # liquidation bar.
+        assert process_pending_order.call_args_list == [
+            call(pending_order=None, bar=sample_bars[0]),
+            call(pending_order=None, bar=third_bar),
+        ]
+
+        # Stop conditions must also be skipped on that bar.
+        assert process_stop_conditions.call_args_list == [
+            call(sample_bars[0]),
+            call(third_bar),
+        ]
+
+    def test_rejected_close_order_still_processes_stop_conditions(
+        self,
+        engine,
+        sample_bars,
+    ):
+        from unittest.mock import Mock, call
+
+        second_bar = sample_bars[1]
+
+        engine._process_liquidation = Mock(
+            return_value=LiquidationStatus.NOT_TRIGGERED
+        )
+
+        process_pending_order = Mock()
+        engine._process_pending_order = process_pending_order
+
+        process_stop_conditions = Mock()
+        engine._process_stop_conditions = process_stop_conditions
+
+        pending_order = Mock()
+
+        engine._create_pending_order = Mock(
+            side_effect=[pending_order, None]
+        )
+
+        # Simulate a rejected close execution.
+        engine._execute_close_order = Mock(return_value=None)
+
+        engine._indicator_engine.update.return_value = {}
+        engine._strategy.on_bar.return_value = None
+
+        engine.run(sample_bars)
+
+        assert process_pending_order.call_args_list == [
+            call(pending_order=None, bar=sample_bars[0]),
+            call(pending_order=pending_order, bar=second_bar),
+        ]
+
+        assert process_stop_conditions.call_args_list == [
+            call(sample_bars[0]),
+            call(second_bar),
+        ]
+
+        engine._execute_close_order.assert_not_called()
+
+    def test_rejected_liquidation_after_new_entry_skips_stop_processing(
+        self,
+        engine,
+        sample_bars,
+    ):
+        from unittest.mock import Mock, call
+
+        first_bar, second_bar = sample_bars
+
+        engine._position_sizer.calculate_quantity.return_value = 1.0
+        engine._indicator_engine.update.return_value = {}
+
+        entry_signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=first_bar.timestamp,
+            price=first_bar.close,
+            stop_loss=90,
+        )
+
+        engine._strategy.on_bar.side_effect = [
+            entry_signal,
+            None,
+        ]
+
+        engine._process_liquidation = Mock(
+            side_effect=[
+                LiquidationStatus.NOT_TRIGGERED,
+                LiquidationStatus.NOT_TRIGGERED,
+                LiquidationStatus.REJECTED,
+            ]
+        )
+
+        process_stop_conditions = Mock()
+        engine._process_stop_conditions = process_stop_conditions
+
+        result = engine.run(sample_bars)
+
+        # The entry order must have opened a real position.
+        assert result.final_position is not None
+        assert result.final_position.side == PositionSide.LONG
+
+        # Liquidation must be checked again after the new entry.
+        assert engine._process_liquidation.call_args_list == [
+            call(first_bar),
+            call(second_bar),
+            call(second_bar),
+        ]
+
+        # Stop conditions must be skipped on the bar where
+        # the post-entry liquidation attempt was rejected.
+        assert process_stop_conditions.call_args_list == [
+            call(first_bar),
         ]
 
     def test_run_returns_correct_backtest_result(
@@ -1395,6 +2219,30 @@ class TestBacktestingEnginePendingOrder:
             volume=10,
         )
 
+    def test_rejects_invalid_pending_order_type(
+        self, engine, bar
+    ):
+        with pytest.raises(
+            TypeError,
+            match="pending_order must be a PendingOrder or None",
+        ):
+            engine._process_pending_order(
+                pending_order=object(),
+                bar=bar,
+            )
+
+    def test_rejects_invalid_bar_type(
+        self, engine, open_pending_order
+    ):
+        with pytest.raises(
+            TypeError,
+            match="bar must be a Bar instance",
+        ):
+            engine._process_pending_order(
+                pending_order=open_pending_order,
+                bar=object(),
+            )
+
     def test_none_pending_order_does_nothing(
         self, engine, bar, monkeypatch
     ):
@@ -1635,6 +2483,22 @@ class TestBacktestingEnginePendingOrder:
 
         execute_close.assert_not_called()
 
+    def test_rejects_unsupported_pending_order_action(
+        self, engine, bar, open_pending_order
+    ):
+        pending_order = open_pending_order
+
+        object.__setattr__(pending_order, "action", object())
+
+        with pytest.raises(
+            ValueError,
+            match="Unsupported pending order action",
+        ):
+            engine._process_pending_order(
+                pending_order=pending_order,
+                bar=bar,
+            )
+
 
 class TestBacktestingEngineStopProcessing:
 
@@ -1772,6 +2636,39 @@ class TestBacktestingEngineLiquidationProcessing:
         return BacktestingEngine(**dependencies)
 
     @pytest.fixture
+    def cross_engine(self, engine):
+        config = BacktestConfig(
+            group_id="BTCUSDT_1h",
+            margin_mode=MarginMode.CROSS,
+            initial_cross_margin_allocation=3_000.0,
+        )
+
+        portfolio = Portfolio(
+            initial_balance=config.initial_balance,
+            initial_cross_margin_allocation=(
+                config.initial_cross_margin_allocation
+            ),
+            account_margin_engine=AccountMarginEngine(
+                maintenance_margin_rate=config.maintenance_margin_rate,
+                liquidation_fee_rate=config.liquidation_fee_rate,
+            ),
+            withdrawal_policy=WithdrawalPolicyFactory.create(
+                config.withdrawal_policy
+            ),
+            withdrawal_safety_buffer_mode=(
+                config.withdrawal_safety_buffer_mode
+            ),
+            withdrawal_safety_buffer_value=(
+                config.withdrawal_safety_buffer_value
+            ),
+        )
+
+        engine._config = config
+        engine._portfolio = portfolio
+
+        return engine
+
+    @pytest.fixture
     def timestamp(self):
         return datetime(2025, 1, 1, tzinfo=timezone.utc)
 
@@ -1785,6 +2682,13 @@ class TestBacktestingEngineLiquidationProcessing:
             close=102,
             volume=10,
         )
+
+    def test_rejects_invalid_bar_type(self, engine):
+        with pytest.raises(
+            TypeError,
+            match="bar must be a Bar instance",
+        ):
+            engine._process_liquidation(object())
 
     def test_no_position_does_nothing(
         self, engine, bar, monkeypatch
@@ -1814,6 +2718,388 @@ class TestBacktestingEngineLiquidationProcessing:
 
         calculate_liquidation_price.assert_not_called()
         liquidate_position.assert_not_called()
+
+    def test_cross_mode_uses_account_margin_engine(
+        self, cross_engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "_position",
+            position,
+        )
+
+        calculate_liquidation_price = Mock(
+            side_effect=AssertionError(
+                "Isolated liquidation formula must not be used"
+            )
+        )
+
+        monkeypatch.setattr(
+            Position,
+            "calculate_liquidation_price",
+            calculate_liquidation_price,
+        )
+
+        calculate_snapshot = Mock(
+            return_value=Mock(liquidation_price=None)
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio.account_margin_engine,
+            "calculate_snapshot",
+            calculate_snapshot,
+        )
+
+        cross_engine._process_liquidation(bar)
+
+        calculate_snapshot.assert_called_once_with(
+            pool_balance=(
+                cross_engine._portfolio.collateral_pool.balance
+            ),
+            position=position,
+            market_price=bar.open,
+        )
+
+        calculate_liquidation_price.assert_not_called()
+
+    def test_cross_long_intrabar_liquidation_uses_snapshot_price(
+        self, cross_engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.entry_price = 100.0
+        position.quantity = 1.0
+
+        intrabar = Bar(
+            timestamp=bar.timestamp,
+            open=100.0,
+            high=105.0,
+            low=85.0,
+            close=95.0,
+            volume=10.0,
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "_position",
+            position,
+        )
+
+        cross_engine._position_highest_price = 100.0
+        cross_engine._position_lowest_price = 100.0
+
+        snapshot = Mock(liquidation_price=90.0)
+
+        calculate_snapshot = Mock(return_value=snapshot)
+
+        monkeypatch.setattr(
+            cross_engine._portfolio.account_margin_engine,
+            "calculate_snapshot",
+            calculate_snapshot,
+        )
+
+        execution_result = Mock(status=OrderStatus.FILLED)
+
+        execute = Mock(return_value=execution_result)
+
+        monkeypatch.setattr(
+            cross_engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        result = cross_engine._process_liquidation(intrabar)
+
+        assert result is LiquidationStatus.EXECUTED
+
+        calculate_snapshot.assert_called_once_with(
+            pool_balance=(
+                cross_engine._portfolio.collateral_pool.balance
+            ),
+            position=position,
+            market_price=intrabar.open,
+        )
+
+        execute.assert_called_once()
+
+        execution_call = execute.call_args.kwargs
+
+        assert execution_call["market_price"] == 90.0
+        assert execution_call["order"].side == OrderSide.SELL
+        assert execution_call["order"].quantity == 1.0
+
+        liquidate_position.assert_called_once()
+
+        liquidation_call = liquidate_position.call_args.kwargs
+
+        assert liquidation_call["execution_result"] is execution_result
+
+        context = liquidation_call["context"]
+
+        assert context.exit_reason == ExitReason.LIQUIDATION
+        assert context.mae == pytest.approx(15.0)
+        assert context.mfe == pytest.approx(5.0)
+
+    def test_cross_short_intrabar_liquidation_uses_snapshot_price(
+        self, cross_engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.SHORT
+        position.entry_price = 100.0
+        position.quantity = 1.0
+
+        intrabar = Bar(
+            timestamp=bar.timestamp,
+            open=100.0,
+            high=115.0,
+            low=95.0,
+            close=105.0,
+            volume=10.0,
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "_position",
+            position,
+        )
+
+        cross_engine._position_highest_price = 100.0
+        cross_engine._position_lowest_price = 100.0
+
+        snapshot = Mock(liquidation_price=110.0)
+
+        calculate_snapshot = Mock(return_value=snapshot)
+
+        monkeypatch.setattr(
+            cross_engine._portfolio.account_margin_engine,
+            "calculate_snapshot",
+            calculate_snapshot,
+        )
+
+        execution_result = Mock(status=OrderStatus.FILLED)
+
+        execute = Mock(return_value=execution_result)
+
+        monkeypatch.setattr(
+            cross_engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        result = cross_engine._process_liquidation(intrabar)
+
+        assert result is LiquidationStatus.EXECUTED
+
+        calculate_snapshot.assert_called_once_with(
+            pool_balance=(
+                cross_engine._portfolio.collateral_pool.balance
+            ),
+            position=position,
+            market_price=intrabar.open,
+        )
+
+        execute.assert_called_once()
+
+        execution_call = execute.call_args.kwargs
+
+        assert execution_call["market_price"] == 110.0
+        assert execution_call["order"].side == OrderSide.BUY
+        assert execution_call["order"].quantity == 1.0
+
+        liquidate_position.assert_called_once()
+
+        liquidation_call = liquidate_position.call_args.kwargs
+
+        assert liquidation_call["execution_result"] is execution_result
+
+        context = liquidation_call["context"]
+
+        assert context.exit_reason == ExitReason.LIQUIDATION
+        assert context.mae == pytest.approx(15.0)
+        assert context.mfe == pytest.approx(5.0)
+
+    def test_cross_long_gap_liquidation_uses_bar_open(
+        self, cross_engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.entry_price = 100.0
+        position.quantity = 1.0
+
+        gap_bar = Bar(
+            timestamp=bar.timestamp,
+            open=85.0,
+            high=90.0,
+            low=80.0,
+            close=88.0,
+            volume=10.0,
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "_position",
+            position,
+        )
+
+        cross_engine._position_highest_price = 100.0
+        cross_engine._position_lowest_price = 100.0
+
+        calculate_snapshot = Mock(
+            return_value=Mock(liquidation_price=90.0)
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio.account_margin_engine,
+            "calculate_snapshot",
+            calculate_snapshot,
+        )
+
+        execution_result = Mock(status=OrderStatus.FILLED)
+
+        execute = Mock(return_value=execution_result)
+
+        monkeypatch.setattr(
+            cross_engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        result = cross_engine._process_liquidation(gap_bar)
+
+        assert result is LiquidationStatus.EXECUTED
+
+        calculate_snapshot.assert_called_once_with(
+            pool_balance=(
+                cross_engine._portfolio.collateral_pool.balance
+            ),
+            position=position,
+            market_price=85.0,
+        )
+
+        execute.assert_called_once()
+
+        execution_call = execute.call_args.kwargs
+
+        assert execution_call["market_price"] == 85.0
+        assert execution_call["order"].side == OrderSide.SELL
+        assert execution_call["order"].quantity == 1.0
+
+        liquidate_position.assert_called_once()
+
+        context = liquidate_position.call_args.kwargs["context"]
+
+        assert context.exit_reason == ExitReason.LIQUIDATION
+        assert context.mae == pytest.approx(15.0)
+        assert context.mfe == pytest.approx(0.0)
+
+    def test_cross_short_gap_liquidation_uses_bar_open(
+        self, cross_engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.SHORT
+        position.entry_price = 100.0
+        position.quantity = 1.0
+
+        gap_bar = Bar(
+            timestamp=bar.timestamp,
+            open=115.0,
+            high=120.0,
+            low=110.0,
+            close=118.0,
+            volume=10.0,
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "_position",
+            position,
+        )
+
+        cross_engine._position_highest_price = 100.0
+        cross_engine._position_lowest_price = 100.0
+
+        calculate_snapshot = Mock(
+            return_value=Mock(liquidation_price=110.0)
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio.account_margin_engine,
+            "calculate_snapshot",
+            calculate_snapshot,
+        )
+
+        execution_result = Mock(status=OrderStatus.FILLED)
+
+        execute = Mock(return_value=execution_result)
+
+        monkeypatch.setattr(
+            cross_engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        result = cross_engine._process_liquidation(gap_bar)
+
+        assert result is LiquidationStatus.EXECUTED
+
+        calculate_snapshot.assert_called_once_with(
+            pool_balance=(
+                cross_engine._portfolio.collateral_pool.balance
+            ),
+            position=position,
+            market_price=115.0,
+        )
+
+        execute.assert_called_once()
+
+        execution_call = execute.call_args.kwargs
+
+        assert execution_call["market_price"] == 115.0
+        assert execution_call["order"].side == OrderSide.BUY
+        assert execution_call["order"].quantity == 1.0
+
+        liquidate_position.assert_called_once()
+
+        context = liquidate_position.call_args.kwargs["context"]
+
+        assert context.exit_reason == ExitReason.LIQUIDATION
+        assert context.mae == pytest.approx(15.0)
+        assert context.mfe == pytest.approx(0.0)
 
     def test_no_liquidation_price_does_nothing(
         self, engine, bar, monkeypatch
@@ -1991,7 +3277,7 @@ class TestBacktestingEngineLiquidationProcessing:
 
         result = engine._process_liquidation(gap_bar)
 
-        assert result is False
+        assert result is LiquidationStatus.REJECTED
 
         execute.assert_called_once()
 
@@ -2187,7 +3473,10 @@ class TestBacktestingEngineLiquidationProcessing:
         )
 
         process_liquidation = Mock(
-            side_effect=[False, True]
+            side_effect=[
+                LiquidationStatus.NOT_TRIGGERED,
+                LiquidationStatus.EXECUTED,
+            ]
         )
 
         process_stops = Mock()
@@ -2216,7 +3505,7 @@ class TestBacktestingEngineLiquidationProcessing:
 
         liquidated = engine._process_liquidation(bar)
 
-        assert liquidated is False
+        assert liquidated is LiquidationStatus.NOT_TRIGGERED
 
         engine._process_pending_order(
             pending_order=pending_order,
@@ -2231,7 +3520,7 @@ class TestBacktestingEngineLiquidationProcessing:
         ):
             liquidated = engine._process_liquidation(bar)
 
-        if not liquidated:
+        if liquidated is LiquidationStatus.NOT_TRIGGERED:
             engine._process_stop_conditions(bar)
 
         assert process_liquidation.call_count == 2
@@ -2273,12 +3562,194 @@ class TestBacktestingEngineLiquidationProcessing:
             Mock(return_value=rejected_result),
         )
 
-        assert engine._process_liquidation(bar) is False
+        assert engine._process_liquidation(bar) is LiquidationStatus.REJECTED
 
         assert engine._position_highest_price == 110.0
         assert engine._position_lowest_price == 85.0
 
         assert engine._portfolio.position is position
+
+    def test_cross_no_liquidation_trigger_keeps_position_open(
+        self, cross_engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.entry_price = 100.0
+        position.quantity = 1.0
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "_position",
+            position,
+        )
+
+        calculate_snapshot = Mock(
+            return_value=Mock(liquidation_price=90.0)
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio.account_margin_engine,
+            "calculate_snapshot",
+            calculate_snapshot,
+        )
+
+        execute = Mock()
+
+        monkeypatch.setattr(
+            cross_engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        result = cross_engine._process_liquidation(bar)
+
+        assert result is LiquidationStatus.NOT_TRIGGERED
+
+        calculate_snapshot.assert_called_once_with(
+            pool_balance=(
+                cross_engine._portfolio.collateral_pool.balance
+            ),
+            position=position,
+            market_price=bar.open,
+        )
+
+        execute.assert_not_called()
+        liquidate_position.assert_not_called()
+
+        assert cross_engine._portfolio.position is position
+
+    def test_cross_no_liquidation_price_does_nothing(
+        self, cross_engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "_position",
+            position,
+        )
+
+        calculate_snapshot = Mock(
+            return_value=Mock(liquidation_price=None)
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio.account_margin_engine,
+            "calculate_snapshot",
+            calculate_snapshot,
+        )
+
+        execute = Mock()
+
+        monkeypatch.setattr(
+            cross_engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        result = cross_engine._process_liquidation(bar)
+
+        assert result is LiquidationStatus.NOT_TRIGGERED
+
+        calculate_snapshot.assert_called_once_with(
+            pool_balance=(
+                cross_engine._portfolio.collateral_pool.balance
+            ),
+            position=position,
+            market_price=bar.open,
+        )
+
+        execute.assert_not_called()
+        liquidate_position.assert_not_called()
+
+        assert cross_engine._portfolio.position is position
+
+    def test_cross_rejected_liquidation_keeps_position_open(
+        self, cross_engine, bar, monkeypatch
+    ):
+        position = Mock(spec=Position)
+        position.side = PositionSide.LONG
+        position.entry_price = 100.0
+        position.quantity = 1.0
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "_position",
+            position,
+        )
+
+        cross_engine._position_highest_price = 100.0
+        cross_engine._position_lowest_price = 100.0
+
+        calculate_snapshot = Mock(
+            return_value=Mock(liquidation_price=90.0)
+        )
+
+        monkeypatch.setattr(
+            cross_engine._portfolio.account_margin_engine,
+            "calculate_snapshot",
+            calculate_snapshot,
+        )
+
+        rejected_result = Mock(status=OrderStatus.REJECTED)
+
+        execute = Mock(return_value=rejected_result)
+
+        monkeypatch.setattr(
+            cross_engine._execution_simulator,
+            "execute",
+            execute,
+        )
+
+        liquidate_position = Mock()
+
+        monkeypatch.setattr(
+            cross_engine._portfolio,
+            "liquidate_position",
+            liquidate_position,
+        )
+
+        gap_bar = Bar(
+            timestamp=bar.timestamp,
+            open=85.0,
+            high=90.0,
+            low=80.0,
+            close=88.0,
+            volume=10.0,
+        )
+
+        result = cross_engine._process_liquidation(gap_bar)
+
+        assert result is LiquidationStatus.REJECTED
+
+        calculate_snapshot.assert_called_once()
+
+        execute.assert_called_once()
+
+        assert execute.call_args.kwargs["market_price"] == 85.0
+        assert execute.call_args.kwargs["order"].side == OrderSide.SELL
+
+        assert cross_engine._portfolio.position is position
+        assert rejected_result in cross_engine._rejected_orders
+
+        liquidate_position.assert_not_called()
 
 
 class TestBacktestingEngineIndicatorUpdate:
@@ -2489,6 +3960,21 @@ class TestBacktestingEnginePendingOrderCreation:
         with pytest.raises(
             ValueError,
             match="Signal timestamp must match the source bar timestamp",
+        ):
+            engine._create_pending_order(signal, bar)
+
+    def test_rejects_unsupported_signal_type(self, engine, bar):
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=bar.timestamp,
+        )
+
+        object.__setattr__(signal, "signal_type", object())
+
+        with pytest.raises(
+            ValueError,
+            match="Unsupported signal type",
         ):
             engine._create_pending_order(signal, bar)
 
@@ -2759,6 +4245,48 @@ class TestBacktestingEngineReversalProcessing:
 
         close_order.assert_called_once()
         open_order.assert_called_once()
+
+    def test_does_not_open_reversal_position_if_close_is_rejected(
+        self,
+        engine,
+        bar,
+        reversal_order,
+        monkeypatch,
+    ):
+        position = Mock(
+            side=PositionSide.LONG,
+            entry_price=100.0,
+            quantity=1.0,
+        )
+
+        monkeypatch.setattr(
+            engine._portfolio,
+            "_position",
+            position,
+        )
+
+        rejected_trade = None
+
+        close_order = Mock(return_value=rejected_trade)
+        open_order = Mock()
+
+        monkeypatch.setattr(
+            engine,
+            "_execute_close_order",
+            close_order,
+        )
+        monkeypatch.setattr(
+            engine,
+            "_execute_open_order",
+            open_order,
+        )
+
+        engine._process_reversal(reversal_order, bar)
+
+        close_order.assert_called_once()
+        open_order.assert_not_called()
+
+        assert engine._portfolio.position is position
 
 
 class TestBacktestingEngineMAEMFE:
@@ -3344,3 +4872,131 @@ class TestBacktestingEngineMAEMFE:
         assert engine._position_lowest_price == pytest.approx(
             engine._portfolio.position.entry_price
         )
+
+    def test_rejects_invalid_bar_type(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+
+        with pytest.raises(
+            TypeError,
+            match="bar must be a Bar instance",
+        ):
+            engine._update_position_extremes(object())
+
+    @pytest.mark.parametrize(
+        "include_bar_range",
+        [None, 1, 0, "True"],
+    )
+    def test_rejects_invalid_include_bar_range(
+        self, dependencies, include_bar_range
+    ):
+        engine = BacktestingEngine(**dependencies)
+
+        timestamp = datetime(
+            2025, 1, 1, 1, tzinfo=timezone.utc
+        )
+
+        bar = Bar(
+            timestamp=timestamp,
+            open=100.0,
+            high=110.0,
+            low=95.0,
+            close=105.0,
+            volume=10.0,
+        )
+
+        with pytest.raises(
+            TypeError,
+            match="include_bar_range must be a bool",
+        ):
+            engine._update_position_extremes(
+                bar,
+                include_bar_range=include_bar_range,
+            )
+
+    def test_clears_price_extremes_when_no_position(
+        self, dependencies
+    ):
+        engine = BacktestingEngine(**dependencies)
+
+        engine._position_highest_price = 120.0
+        engine._position_lowest_price = 90.0
+
+        timestamp = datetime(
+            2025, 1, 1, 1, tzinfo=timezone.utc
+        )
+
+        bar = Bar(
+            timestamp=timestamp,
+            open=100.0,
+            high=110.0,
+            low=95.0,
+            close=105.0,
+            volume=10.0,
+        )
+
+        engine._update_position_extremes(bar)
+
+        assert engine._position_highest_price is None
+        assert engine._position_lowest_price is None
+
+    def test_raises_when_no_position_is_open(self, dependencies):
+        engine = BacktestingEngine(**dependencies)
+
+        with pytest.raises(
+            InvalidStateError,
+            match="Cannot calculate MAE/MFE without an open position",
+        ):
+            engine._calculate_mae_mfe()
+
+    def test_raises_when_position_extremes_are_not_initialized(
+        self, dependencies
+    ):
+        engine = BacktestingEngine(**dependencies)
+        engine._position_sizer.calculate_quantity.return_value = 2.0
+
+        timestamp = datetime(
+            2025, 1, 1, 1, tzinfo=timezone.utc
+        )
+
+        signal = Signal(
+            signal_type=SignalType.ENTRY,
+            side=PositionSide.LONG,
+            timestamp=timestamp - timedelta(hours=1),
+            stop_loss=90.0,
+            take_profit=120.0,
+        )
+
+        pending_order = PendingOrder(
+            signal=signal,
+            created_at=timestamp,
+            action=OrderAction.OPEN,
+        )
+
+        engine._execute_open_order(
+            pending_order=pending_order,
+            market_price=100.0,
+            timestamp=timestamp,
+        )
+
+        engine._position_highest_price = None
+        engine._position_lowest_price = None
+
+        with pytest.raises(
+            InvalidStateError,
+            match="Position price extremes have not been initialized",
+        ):
+            engine._calculate_mae_mfe()
+
+
+class TestBacktestingEngineQuantityValidation:
+
+    def test_rejects_overflowing_real_quantity(self):
+        with pytest.raises(
+            ValueError,
+            match="Position quantity must be finite and positive",
+        ):
+            BacktestingEngine._validate_quantity(
+                10 ** 10000
+            )
+
+

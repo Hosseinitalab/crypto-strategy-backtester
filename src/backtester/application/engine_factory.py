@@ -18,6 +18,11 @@ from backtester.indicators.moving_average import SMA, SMAParameters
 from backtester.indicators.relative_strength_index import RSI, RSIParameters
 from backtester.portfolio.portfolio import Portfolio
 from backtester.portfolio.sizing import RiskBasedPositionSizer
+from backtester.portfolio.account_margin_engine import AccountMarginEngine
+from backtester.portfolio.models import MarginMode
+from backtester.portfolio.withdrawal_policy_factory import (
+    WithdrawalPolicyFactory,
+)
 from backtester.risk.stop_loss import (
     ATRStopLossProvider,
     FixedPercentageStopLossProvider,
@@ -83,9 +88,40 @@ class EngineFactory:
             slippage_rate=backtest_config.slippage_rate,
         )
 
-        portfolio = Portfolio(
-            initial_balance=backtest_config.initial_balance,
-        )
+
+        if backtest_config.margin_mode is MarginMode.CROSS:
+            account_margin_engine = AccountMarginEngine(
+                maintenance_margin_rate=(
+                    backtest_config.maintenance_margin_rate
+                ),
+                liquidation_fee_rate=(
+                    backtest_config.liquidation_fee_rate
+                ),
+            )
+
+            withdrawal_policy = WithdrawalPolicyFactory.create(
+                backtest_config.withdrawal_policy
+            )
+
+            portfolio = Portfolio(
+                initial_balance=backtest_config.initial_balance,
+                initial_cross_margin_allocation=(
+                    backtest_config.initial_cross_margin_allocation
+                ),
+                account_margin_engine=account_margin_engine,
+                withdrawal_policy=withdrawal_policy,
+                withdrawal_safety_buffer_mode=(
+                    backtest_config.withdrawal_safety_buffer_mode
+                ),
+                withdrawal_safety_buffer_value=(
+                    backtest_config.withdrawal_safety_buffer_value
+                ),
+            )
+        else:
+            portfolio = Portfolio(
+                initial_balance=backtest_config.initial_balance,
+            )
+
 
         position_sizer = RiskBasedPositionSizer()
 

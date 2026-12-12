@@ -7,9 +7,11 @@ from backtester.core.signals import PositionSide
 from backtester.portfolio.models import (
     EquityPoint,
     ExitReason,
+    MarginMode,
     Trade,
     TradeCloseContext,
 )
+
 
 def make_trade(**overrides):
     entry_timestamp = datetime(
@@ -681,3 +683,91 @@ def test_non_liquidation_trade_rejects_insurance_fund_loss():
         match="liquidation_fee and insurance_fund_loss",
     ):
         make_trade(insurance_fund_loss=1.0)
+
+
+def test_cross_liquidation_within_pool_has_no_insurance_loss():
+    trade = make_trade(
+        exit_reason=ExitReason.LIQUIDATION,
+        exit_signal_timestamp=None,
+        exit_price=49000.0,
+        liquidation_fee=0.25,
+        margin_mode=MarginMode.CROSS,
+        cross_pool_balance_before_liquidation=300.0,
+        insurance_fund_loss=0.0,
+    )
+
+    assert trade.insurance_fund_loss == 0.0
+    assert trade.net_pnl == pytest.approx(-11.26)
+
+
+def test_cross_liquidation_exceeding_pool_records_insurance_loss():
+    trade = make_trade(
+        exit_reason=ExitReason.LIQUIDATION,
+        exit_signal_timestamp=None,
+        exit_price=1000.0,
+        liquidation_fee=0.25,
+        margin_mode=MarginMode.CROSS,
+        cross_pool_balance_before_liquidation=300.0,
+        insurance_fund_loss=190.76,
+    )
+
+    assert trade.insurance_fund_loss == pytest.approx(190.76)
+    assert trade.net_pnl == pytest.approx(-300.5)
+
+
+def test_cross_liquidation_with_zero_pool_balance():
+    trade = make_trade(
+        exit_reason=ExitReason.LIQUIDATION,
+        exit_signal_timestamp=None,
+        exit_price=1000.0,
+        liquidation_fee=0.25,
+        margin_mode=MarginMode.CROSS,
+        cross_pool_balance_before_liquidation=0.0,
+        insurance_fund_loss=490.76,
+    )
+
+    assert trade.insurance_fund_loss == pytest.approx(490.76)
+    assert trade.net_pnl == pytest.approx(-0.5)
+
+
+@pytest.mark.parametrize(
+    "pool_balance",
+    [
+        -1.0,
+        float("nan"),
+        float("inf"),
+        True,
+        "300",
+    ],
+)
+def test_cross_liquidation_rejects_invalid_pool_balance(pool_balance):
+    with pytest.raises((TypeError, ValueError)):
+        make_trade(
+            exit_reason=ExitReason.LIQUIDATION,
+            exit_signal_timestamp=None,
+            exit_price=49000.0,
+            liquidation_fee=0.25,
+            margin_mode=MarginMode.CROSS,
+            cross_pool_balance_before_liquidation=pool_balance,
+            insurance_fund_loss=0.0,
+        )
+
+
+def test_cross_liquidation_requires_pool_balance():
+    with pytest.raises(TypeError):
+        make_trade(
+            exit_reason=ExitReason.LIQUIDATION,
+            exit_signal_timestamp=None,
+            margin_mode=MarginMode.CROSS,
+            cross_pool_balance_before_liquidation=None,
+        )
+
+
+def test_isolated_liquidation_rejects_cross_pool_balance():
+    with pytest.raises(ValueError):
+        make_trade(
+            exit_reason=ExitReason.LIQUIDATION,
+            exit_signal_timestamp=None,
+            margin_mode=MarginMode.ISOLATED,
+            cross_pool_balance_before_liquidation=300.0,
+        )

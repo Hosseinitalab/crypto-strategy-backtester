@@ -15,6 +15,7 @@ from backtester.engine.models import (
     BacktestResult,
     OrderAction,
     PendingOrder,
+    LiquidationStatus,
 )
 from backtester.execution.factory import OrderFactory
 from backtester.execution.models import (
@@ -80,12 +81,6 @@ class BacktestingEngine:
                     f"{expected_type.__name__}"
                 )
 
-        if config.margin_mode == MarginMode.CROSS:
-            raise NotImplementedError(
-                "Cross Margin mode is not supported yet. "
-                "Only Isolated Margin mode is currently available."
-            )
-
         self._strategy = strategy
         self._indicator_engine = indicator_engine
         self._execution_simulator = execution_simulator
@@ -143,12 +138,11 @@ class BacktestingEngine:
 
             last_bar = bar
 
-
             # Check whether the position that existed at the
             # beginning of this bar must be liquidated.
-            liquidated = self._process_liquidation(bar)
+            liquidation_status = self._process_liquidation(bar)
 
-            if not liquidated:
+            if liquidation_status is LiquidationStatus.NOT_TRIGGERED:
                 position_before_pending = self._portfolio.position
 
                 self._process_pending_order(
@@ -163,11 +157,10 @@ class BacktestingEngine:
                     position_after_pending is not None
                     and position_after_pending is not position_before_pending
                 ):
-                    liquidated = self._process_liquidation(bar)
+                    liquidation_status = self._process_liquidation(bar)
 
-                if not liquidated:
+                if liquidation_status is LiquidationStatus.NOT_TRIGGERED:
                     self._process_stop_conditions(bar)
-
 
             # Track the full bar range if the position is still open.
             if self._portfolio.position is not None:
@@ -277,11 +270,6 @@ class BacktestingEngine:
                 "Portfolio equity is not in its initial state"
             )
 
-        if self._portfolio.free_margin != self._portfolio.initial_balance:
-            raise InvalidStateError(
-                "Portfolio free margin is not in its initial state"
-            )
-
         if self._portfolio.used_margin != 0:
             raise InvalidStateError(
                 "Portfolio used margin must be zero"
@@ -291,6 +279,74 @@ class BacktestingEngine:
             raise InvalidStateError(
                 "Portfolio unrealized PnL must be zero"
             )
+
+        # Ensure the configured margin mode matches the Portfolio.
+        has_cross_services = (
+            self._portfolio.account_margin_engine is not None
+        )
+
+        if self._config.margin_mode is MarginMode.CROSS:
+            if not has_cross_services:
+                raise InvalidStateError(
+                    "Cross Margin mode requires Cross Margin "
+                    "Portfolio services"
+                )
+
+            pool_balance = self._portfolio.collateral_pool.balance
+
+            snapshot = (
+                self._portfolio.account_margin_engine.calculate_snapshot(
+                    pool_balance=pool_balance,
+                    position=None,
+                    market_price=None,
+                )
+            )
+
+            if pool_balance != self._config.initial_cross_margin_allocation:
+                raise InvalidStateError(
+                    "Cross Margin account balance is not in its "
+                    "initial state"
+                )
+
+            if snapshot.equity != pool_balance:
+                raise InvalidStateError(
+                    "Cross Margin account equity is not in its "
+                    "initial state"
+                )
+
+            if snapshot.free_margin != pool_balance:
+                raise InvalidStateError(
+                    "Cross Margin account free margin is not in its "
+                    "initial state"
+                )
+
+            if (
+                snapshot.unrealized_pnl != 0
+                or snapshot.used_margin != 0
+                or snapshot.maintenance_margin != 0
+                or snapshot.liquidation_fee_reserve != 0
+                or snapshot.liquidation_price is not None
+                or snapshot.market_price is not None
+            ):
+                raise InvalidStateError(
+                    "Cross Margin account metrics are not in their "
+                    "initial state"
+                )
+
+        elif has_cross_services:
+            raise InvalidStateError(
+                "Isolated Margin mode cannot use Cross Margin "
+                "Portfolio services"
+            )
+
+        if self._config.margin_mode is MarginMode.ISOLATED:
+            if (
+                self._portfolio.free_margin
+                != self._portfolio.initial_balance
+            ):
+                raise InvalidStateError(
+                    "Portfolio free margin is not in its initial state"
+                )
 
     def _iter_validated_bars(self, bars: Iterable[Bar]):
         """Yield bars while validating their chronological sequence."""
@@ -391,7 +447,19 @@ class BacktestingEngine:
         )
 
         # Calculate position quantity based on risk.
-        equity = self._portfolio.equity
+        if self._config.margin_mode is MarginMode.CROSS:
+            cross_snapshot = (
+                self._portfolio.account_margin_engine.calculate_snapshot(
+                    pool_balance=self._portfolio.collateral_pool.balance,
+                    position=None,
+                    market_price=None,
+                )
+            )
+            equity = cross_snapshot.equity
+            available_margin = cross_snapshot.free_margin
+        else:
+            equity = self._portfolio.equity
+            available_margin = equity
 
         risk_based_quantity = self._position_sizer.calculate_quantity(
             equity=equity,
@@ -412,8 +480,9 @@ class BacktestingEngine:
         cost_per_unit = margin_per_unit + commission_per_unit
 
         margin_safety_factor = 0.99
+
         max_margin_quantity = (
-            equity * margin_safety_factor
+            available_margin * margin_safety_factor
         ) / cost_per_unit
 
         # Respect both risk and margin constraints.
@@ -946,7 +1015,7 @@ class BacktestingEngine:
             timestamp=bar.timestamp,
         )
 
-    def _process_liquidation(self, bar: Bar) -> bool:
+    def _process_liquidation(self, bar: Bar) -> LiquidationStatus:
         """Check and execute position liquidation."""
 
         if not isinstance(bar, Bar):
@@ -955,20 +1024,32 @@ class BacktestingEngine:
         position = self._portfolio.position
 
         if position is None:
-            return False
+            return LiquidationStatus.NOT_TRIGGERED
 
-        liquidation_price = position.calculate_liquidation_price(
-            maintenance_margin_rate=(
-                self._config.maintenance_margin_rate
-            ),
-            liquidation_fee_rate=(
-                self._config.liquidation_fee_rate
-            ),
-        )
+        if self._config.margin_mode is MarginMode.CROSS:
+            cross_snapshot = (
+                self._portfolio.account_margin_engine.calculate_snapshot(
+                    pool_balance=self._portfolio.collateral_pool.balance,
+                    position=position,
+                    market_price=bar.open,
+                )
+            )
+
+            liquidation_price = cross_snapshot.liquidation_price
+
+        else:
+            liquidation_price = position.calculate_liquidation_price(
+                maintenance_margin_rate=(
+                    self._config.maintenance_margin_rate
+                ),
+                liquidation_fee_rate=(
+                    self._config.liquidation_fee_rate
+                ),
+            )
 
         # No liquidation is possible at this leverage.
         if liquidation_price is None:
-            return False
+            return LiquidationStatus.NOT_TRIGGERED
 
         # Determine whether liquidation has been triggered.
         if position.side == PositionSide.LONG:
@@ -984,7 +1065,7 @@ class BacktestingEngine:
             order_side = OrderSide.BUY
 
         if not is_liquidated:
-            return False
+            return LiquidationStatus.NOT_TRIGGERED
 
         # A gap exit executes at the opening price.
         # An intrabar exit executes at the liquidation price.
@@ -1015,7 +1096,7 @@ class BacktestingEngine:
         # Keep the position open if execution is rejected.
         if execution_result.status == OrderStatus.REJECTED:
             self._rejected_orders.append(execution_result)
-            return False
+            return LiquidationStatus.REJECTED
 
         exit_timestamp = (
             bar.timestamp + self._config.bar_duration
@@ -1041,7 +1122,7 @@ class BacktestingEngine:
         self._position_highest_price = None
         self._position_lowest_price = None
 
-        return True
+        return LiquidationStatus.EXECUTED
 
     @staticmethod
     def _validate_quantity(quantity: float) -> None:

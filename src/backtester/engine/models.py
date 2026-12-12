@@ -18,6 +18,12 @@ class OrderAction(Enum):
     CLOSE = "close"
 
 
+class LiquidationStatus(Enum):
+    NOT_TRIGGERED = "not_triggered"
+    EXECUTED = "executed"
+    REJECTED = "rejected"
+    
+
 @dataclass(frozen=True)
 class PendingOrder:
     signal: Signal

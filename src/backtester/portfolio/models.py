@@ -123,7 +123,14 @@ class Trade:
     liquidation_fee: float = 0.0
     insurance_fund_loss: float = 0.0
 
+    margin_mode: MarginMode = MarginMode.ISOLATED
+    cross_pool_balance_before_liquidation: float | None = None
+
     def __post_init__(self) -> None:
+
+        if not isinstance(self.margin_mode, MarginMode):
+            raise TypeError("margin_mode must be a MarginMode")
+
         # Validate trade ID
         if not isinstance(self.trade_id, UUID):
             raise TypeError("trade_id must be a UUID")
@@ -369,7 +376,6 @@ class Trade:
                 "margin must equal quantity * entry_price / leverage"
             )
 
-
         # Validate liquidation accounting
         if self.exit_reason != ExitReason.LIQUIDATION:
             if (
@@ -381,7 +387,39 @@ class Trade:
                     "must be zero for non-liquidation trades"
                 )
 
+            if self.cross_pool_balance_before_liquidation is not None:
+                raise ValueError(
+                    "cross_pool_balance_before_liquidation must be None "
+                    "for non-liquidation trades"
+                )
+
         else:
+            if self.margin_mode == MarginMode.ISOLATED:
+                if self.cross_pool_balance_before_liquidation is not None:
+                    raise ValueError(
+                        "cross_pool_balance_before_liquidation must be None "
+                        "for isolated liquidation"
+                    )
+
+                loss_limit = self.margin
+
+            else:
+                pool_balance = self.cross_pool_balance_before_liquidation
+
+                if isinstance(pool_balance, bool) or not isinstance(pool_balance, Real):
+                    raise TypeError(
+                        "cross_pool_balance_before_liquidation "
+                        "must be a real number for cross liquidation"
+                    )
+
+                if not _is_finite(pool_balance) or pool_balance < 0:
+                    raise ValueError(
+                        "cross_pool_balance_before_liquidation "
+                        "must be finite and non-negative"
+                    )
+
+                loss_limit = pool_balance
+
             try:
                 total_liquidation_loss = max(
                     0.0,
@@ -392,7 +430,7 @@ class Trade:
 
                 expected_insurance_fund_loss = max(
                     0.0,
-                    total_liquidation_loss - self.margin,
+                    total_liquidation_loss - loss_limit,
                 )
 
             except OverflowError:
@@ -417,7 +455,6 @@ class Trade:
                     "insurance_fund_loss is inconsistent "
                     "with the liquidation loss and margin"
                 )
-
 
     @property
     def gross_pnl(self) -> float:
@@ -455,8 +492,14 @@ class Trade:
                     + self.liquidation_fee
                 )
 
+                loss_limit = (
+                    self.margin
+                    if self.margin_mode == MarginMode.ISOLATED
+                    else self.cross_pool_balance_before_liquidation
+                )
+
                 trader_loss = min(
-                    self.margin,
+                    loss_limit,
                     max(0.0, total_liquidation_loss),
                 )
 

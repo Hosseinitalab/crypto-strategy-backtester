@@ -224,7 +224,7 @@ class TestBacktestResult:
 
     @pytest.mark.parametrize(
         "field",
-        ["trades", "equity_curve", "unfilled_orders"],
+        ["trades", "equity_curve", "unfilled_orders", "rejected_orders"]
     )
     def test_collections_must_be_tuples(self, valid_backtest_metadata, field):
         kwargs = {
@@ -246,7 +246,7 @@ class TestBacktestResult:
 
     @pytest.mark.parametrize(
         "field",
-        ["trades", "equity_curve", "unfilled_orders"],
+        ["trades", "equity_curve", "unfilled_orders", "rejected_orders"]
     )
     def test_invalid_collection_items(self, valid_backtest_metadata, field):
         kwargs = {
@@ -321,6 +321,86 @@ class TestBacktestResult:
 
         with pytest.raises(ValueError, match="must be finite"):
             BacktestResult(**kwargs)
+
+    @pytest.mark.parametrize(
+        "value,exception,error",
+        [
+            (
+                True,
+                TypeError,
+                "final_price must be numeric",
+            ),
+            (
+                "100",
+                TypeError,
+                "final_price must be numeric",
+            ),
+            (
+                float("inf"),
+                ValueError,
+                "final_price must be finite",
+            ),
+            (
+                float("-inf"),
+                ValueError,
+                "final_price must be finite",
+            ),
+            (
+                float("nan"),
+                ValueError,
+                "final_price must be finite",
+            ),
+            (
+                0,
+                ValueError,
+                "final_price must be positive",
+            ),
+            (
+                -100,
+                ValueError,
+                "final_price must be positive",
+            ),
+        ],
+    )
+    def test_final_price_validation(
+        self,
+        valid_backtest_metadata,
+        value,
+        exception,
+        error,
+    ):
+        with pytest.raises(exception, match=error):
+            BacktestResult(
+                initial_balance=10_000.0,
+                final_balance=10_000.0,
+                final_equity=10_000.0,
+                trades=(),
+                equity_curve=(),
+                unfilled_orders=(),
+                metadata=valid_backtest_metadata,
+                final_position=None,
+                final_price=value,
+            )
+
+    def test_invalid_final_position_type(
+        self,
+        valid_backtest_metadata,
+    ):
+        with pytest.raises(
+            TypeError,
+            match="final_position must be a Position or None",
+        ):
+            BacktestResult(
+                initial_balance=10_000.0,
+                final_balance=10_000.0,
+                final_equity=10_000.0,
+                trades=(),
+                equity_curve=(),
+                unfilled_orders=(),
+                metadata=valid_backtest_metadata,
+                final_position="invalid",
+                final_price=100.0,
+            )
 
     def test_metadata_is_preserved(
         self,
@@ -415,6 +495,23 @@ class TestBacktestResult:
                 metadata=valid_backtest_metadata,
             )
 
+    def test_invalid_metadata_type(self):
+        with pytest.raises(
+            TypeError,
+            match="metadata must be a BacktestMetadata instance",
+        ):
+            BacktestResult(
+                initial_balance=10_000.0,
+                final_balance=10_000.0,
+                final_equity=10_000.0,
+                trades=(),
+                equity_curve=(),
+                unfilled_orders=(),
+                metadata=object(),
+                final_position=None,
+                final_price=100.0,
+            )
+
 
 class TestBacktestMetadata:
 
@@ -471,6 +568,198 @@ class TestBacktestMetadata:
     def test_metadata_is_immutable(self, valid_backtest_metadata):
         with pytest.raises(FrozenInstanceError):
             valid_backtest_metadata.strategy_name = "OtherStrategy"
+
+    @pytest.mark.parametrize(
+        "run_id,exception,error",
+        [
+            (123, TypeError, "run_id must be a string"),
+            ("   ", ValueError, "run_id cannot be empty"),
+        ],
+    )
+    def test_run_id_validation(
+        self,
+        valid_backtest_metadata,
+        run_id,
+        exception,
+        error,
+    ):
+        with pytest.raises(exception, match=error):
+            replace(valid_backtest_metadata, run_id=run_id)
+
+    @pytest.mark.parametrize(
+        "created_at,exception,error",
+        [
+            (
+                "2026-01-01",
+                TypeError,
+                "created_at must be a datetime",
+            ),
+            (
+                datetime(2026, 1, 1),
+                ValueError,
+                "created_at must be timezone-aware",
+            ),
+        ],
+    )
+    def test_created_at_validation(
+        self,
+        valid_backtest_metadata,
+        created_at,
+        exception,
+        error,
+    ):
+        with pytest.raises(exception, match=error):
+            replace(
+                valid_backtest_metadata,
+                created_at=created_at,
+            )
+
+    @pytest.mark.parametrize(
+        "strategy_name,exception,error",
+        [
+            (
+                123,
+                TypeError,
+                "strategy_name must be a string",
+            ),
+            (
+                "   ",
+                ValueError,
+                "strategy_name cannot be empty",
+            ),
+        ],
+    )
+    def test_strategy_name_validation(
+        self,
+        valid_backtest_metadata,
+        strategy_name,
+        exception,
+        error,
+    ):
+        with pytest.raises(exception, match=error):
+            replace(
+                valid_backtest_metadata,
+                strategy_name=strategy_name,
+            )
+
+    @pytest.mark.parametrize(
+        "field,value,error",
+        [
+            (
+                "market_data",
+                object(),
+                "market_data must be a MarketDataInfo instance",
+            ),
+            (
+                "config",
+                object(),
+                "config must be a BacktestConfig instance",
+            ),
+        ],
+    )
+    def test_dependency_types_are_validated(
+        self,
+        valid_backtest_metadata,
+        field,
+        value,
+        error,
+    ):
+        with pytest.raises(TypeError, match=error):
+            replace(
+                valid_backtest_metadata,
+                **{field: value},
+            )
+
+    def test_group_id_must_be_a_string(
+        self,
+        valid_backtest_metadata,
+    ):
+        with pytest.raises(
+            TypeError,
+            match="group_id must be a string",
+        ):
+            replace(
+                valid_backtest_metadata,
+                group_id=123,
+            )
+
+    def test_group_id_must_match_config(
+        self,
+        valid_backtest_metadata,
+    ):
+        with pytest.raises(
+            ValueError,
+            match="group_id must match config.group_id",
+        ):
+            replace(
+                valid_backtest_metadata,
+                group_id="different_group",
+            )
+
+    @pytest.mark.parametrize(
+        "start_time,end_time",
+        [
+            (
+                datetime(2026, 1, 1, tzinfo=timezone.utc),
+                datetime(2026, 1, 1, tzinfo=timezone.utc),
+            ),
+            (
+                datetime(2026, 1, 2, tzinfo=timezone.utc),
+                datetime(2026, 1, 1, tzinfo=timezone.utc),
+            ),
+        ],
+    )
+    def test_data_start_time_must_be_earlier_than_end_time(
+        self,
+        valid_backtest_metadata,
+        start_time,
+        end_time,
+    ):
+        with pytest.raises(
+            ValueError,
+            match="data_start_time must be earlier than data_end_time",
+        ):
+            replace(
+                valid_backtest_metadata,
+                data_start_time=start_time,
+                data_end_time=end_time,
+            )
+
+    @pytest.mark.parametrize(
+        "field",
+        ["data_start_time", "data_end_time"],
+    )
+    def test_data_times_must_be_datetime(
+        self,
+        valid_backtest_metadata,
+        field,
+    ):
+        with pytest.raises(
+            TypeError,
+            match=f"{field} must be a datetime",
+        ):
+            replace(
+                valid_backtest_metadata,
+                **{field: "2026-01-01"},
+            )
+
+    @pytest.mark.parametrize(
+        "field",
+        ["data_start_time", "data_end_time"],
+    )
+    def test_data_times_must_be_timezone_aware(
+        self,
+        valid_backtest_metadata,
+        field,
+    ):
+        with pytest.raises(
+            ValueError,
+            match=f"{field} must be timezone-aware",
+        ):
+            replace(
+                valid_backtest_metadata,
+                **{field: datetime(2026, 1, 1)},
+            )
 
     @pytest.mark.parametrize(
         "field,value",

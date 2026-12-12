@@ -1,5 +1,6 @@
 
 from datetime import datetime, timezone
+from dataclasses import replace
 
 import pytest
 
@@ -418,3 +419,14 @@ def test_liquidation_price_rejects_invalid_rates(
             maintenance_rate,
             fee_rate,
         )
+
+
+def test_short_liquidation_price_with_leverage_one(short_position):
+    position = replace(short_position, leverage=1.0)
+
+    liquidation_price = position.calculate_liquidation_price(
+        maintenance_margin_rate=0.0,
+        liquidation_fee_rate=0.0,
+    )
+
+    assert liquidation_price == pytest.approx(100000.0)
