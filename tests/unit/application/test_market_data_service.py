@@ -5,8 +5,11 @@ import pytest
 
 from backtester.application.market_data_service import MarketDataService
 from backtester.data.models import Bar, MarketDataRequest
-from backtester.data.providers.base import BaseDataProvider
 from backtester.data.cache.market_data_cache import MarketDataCache
+from backtester.data.providers.base import (
+    BaseDataProvider,
+    DataProviderConnectionError,
+)
 
 
 class DummyDataProvider(BaseDataProvider):
@@ -839,6 +842,177 @@ def test_load_refreshes_latest_two_closed_candles(
     assert len(provider.calls) == 1
     assert provider.calls[0].start_time == bars[1].timestamp
     assert provider.calls[0].end_time == now
+
+
+def test_load_uses_complete_cache_when_binance_is_offline(
+    market_data_cache,
+    monkeypatch,
+):
+    now = datetime(2026, 1, 10, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(
+        "backtester.application.market_data_service.datetime",
+        FixedDateTime,
+    )
+
+    start_time = now - timedelta(hours=3)
+
+    bars = [
+        Bar(
+            timestamp=start_time + timedelta(hours=i),
+            open=100 + i,
+            high=110 + i,
+            low=90 + i,
+            close=105 + i,
+            volume=1000,
+        )
+        for i in range(3)
+    ]
+
+    market_data_cache.save(
+        exchange="binance",
+        symbol="BTCUSDT",
+        timeframe="1h",
+        bars=bars,
+    )
+
+    class OfflineDataProvider(DummyDataProvider):
+        def fetch(
+            self,
+            request,
+            progress_callback=None,
+            cancel_event=None,
+        ):
+            if hasattr(self, "calls"):
+                self.calls.append(request)
+
+            raise DataProviderConnectionError(
+                "Binance is offline"
+            )
+
+    provider = OfflineDataProvider([])
+    provider.calls = []
+
+    service = MarketDataService(
+        provider,
+        cache=market_data_cache,
+    )
+
+    request = MarketDataRequest(
+        symbol="BTCUSDT",
+        exchange="Binance",
+        timeframe="1h",
+        start_time=start_time,
+        end_time=now,
+    )
+
+    result = service.load(request)
+
+    assert result == bars
+    assert len(provider.calls) == 1
+
+    cached_bars = market_data_cache.load(
+        exchange="binance",
+        symbol="BTCUSDT",
+        timeframe="1h",
+        start_time=start_time,
+        end_time=now,
+    )
+
+    assert cached_bars == bars
+
+
+def test_load_raises_when_cache_is_incomplete_and_binance_is_offline(
+    market_data_cache,
+    monkeypatch,
+):
+    now = datetime(2026, 1, 10, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(
+        "backtester.application.market_data_service.datetime",
+        FixedDateTime,
+    )
+
+    start_time = now - timedelta(hours=3)
+
+    bars = [
+        Bar(
+            timestamp=start_time + timedelta(hours=i),
+            open=100 + i,
+            high=110 + i,
+            low=90 + i,
+            close=105 + i,
+            volume=1000,
+        )
+        for i in range(3)
+    ]
+
+    cached_bars = bars[:2]
+
+    market_data_cache.save(
+        exchange="binance",
+        symbol="BTCUSDT",
+        timeframe="1h",
+        bars=cached_bars,
+    )
+
+    class OfflineDataProvider(DummyDataProvider):
+        def fetch(
+            self,
+            request,
+            progress_callback=None,
+            cancel_event=None,
+        ):
+            if hasattr(self, "calls"):
+                self.calls.append(request)
+
+            raise DataProviderConnectionError(
+                "Binance is offline"
+            )
+
+    provider = OfflineDataProvider([])
+    provider.calls = []
+
+    service = MarketDataService(
+        provider,
+        cache=market_data_cache,
+    )
+
+    request = MarketDataRequest(
+        symbol="BTCUSDT",
+        exchange="Binance",
+        timeframe="1h",
+        start_time=start_time,
+        end_time=now,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="cache is incomplete",
+    ):
+        service.load(request)
+
+    assert len(provider.calls) == 1
+
+    remaining_bars = market_data_cache.load(
+        exchange="binance",
+        symbol="BTCUSDT",
+        timeframe="1h",
+        start_time=start_time,
+        end_time=now,
+    )
+
+    assert remaining_bars == cached_bars
 
 
 def test_load_cancels_before_cache_access(
@@ -1968,3 +2142,75 @@ def test_fetch_missing_ranges_rejects_missing_cache(
             request=market_data_request,
             missing_ranges=[],
         )
+
+
+def test_load_raises_when_provider_returns_no_bars(
+    market_data_cache,
+    monkeypatch,
+):
+    now = datetime(2026, 1, 10, tzinfo=timezone.utc)
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(
+        "backtester.application.market_data_service.datetime",
+        FixedDateTime,
+    )
+
+    start_time = now - timedelta(hours=3)
+
+    bars = [
+        Bar(
+            timestamp=start_time + timedelta(hours=i),
+            open=100 + i,
+            high=110 + i,
+            low=90 + i,
+            close=105 + i,
+            volume=1000,
+        )
+        for i in range(3)
+    ]
+
+    market_data_cache.save(
+        exchange="binance",
+        symbol="BTCUSDT",
+        timeframe="1h",
+        bars=bars[:1],
+    )
+
+    provider = DummyDataProvider([])
+    provider.calls = []
+
+    service = MarketDataService(
+        provider,
+        cache=market_data_cache,
+    )
+
+    request = MarketDataRequest(
+        symbol="BTCUSDT",
+        exchange="Binance",
+        timeframe="1h",
+        start_time=start_time,
+        end_time=now,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="cache is incomplete",
+    ):
+        service.load(request)
+
+    assert len(provider.calls) == 1
+
+    remaining_bars = market_data_cache.load(
+        exchange="binance",
+        symbol="BTCUSDT",
+        timeframe="1h",
+        start_time=start_time,
+        end_time=now,
+    )
+
+    assert remaining_bars == bars[:1]

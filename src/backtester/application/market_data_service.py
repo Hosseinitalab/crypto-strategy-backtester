@@ -1,10 +1,13 @@
 from datetime import timedelta, timezone, datetime
 
 from backtester.data.models import Bar, MarketDataRequest
-from backtester.data.providers.base import BaseDataProvider
 from backtester.application.timeframe_converter import TimeframeConverter
 from backtester.data.quality import DataQualityReport
 from backtester.data.cache.market_data_cache import MarketDataCache
+from backtester.data.providers.base import (
+    BaseDataProvider,
+    DataProviderConnectionError,
+)
 
 
 
@@ -89,8 +92,10 @@ class MarketDataService:
                 "No closed candles found in the requested range."
             )
 
+        exchange = request.exchange.lower()
+
         cached_timestamps = self._cache.get_cached_timestamps(
-            exchange=request.exchange.lower(),
+            exchange=exchange,
             symbol=request.symbol,
             timeframe=request.timeframe,
             start_time=expected_timestamps[0],
@@ -115,27 +120,39 @@ class MarketDataService:
             if timestamp >= refresh_boundary
         }
 
-        self._cache.delete(
-            exchange=request.exchange.lower(),
-            symbol=request.symbol,
-            timeframe=request.timeframe,
-            timestamps=refresh_timestamps,
+        # Keep existing cached candles while refreshing them.
+        cached_timestamps_for_fetch = (
+            cached_timestamps - refresh_timestamps
         )
-
-        cached_timestamps.difference_update(refresh_timestamps)
 
         missing_ranges = self._get_missing_ranges(
             expected_timestamps=expected_timestamps,
-            cached_timestamps=cached_timestamps,
+            cached_timestamps=cached_timestamps_for_fetch,
             duration=duration,
         )
 
-        self._fetch_missing_ranges(
-            request=request,
-            missing_ranges=missing_ranges,
-            progress_callback=progress_callback,
-            cancel_event=cancel_event,
-        )
+        try:
+            self._fetch_missing_ranges(
+                request=request,
+                missing_ranges=missing_ranges,
+                progress_callback=progress_callback,
+                cancel_event=cancel_event,
+            )
+
+        except DataProviderConnectionError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError(
+                    "Backtest cancelled by user."
+                ) from exc
+
+            self._raise_if_cache_incomplete(
+                exchange=exchange,
+                symbol=request.symbol,
+                timeframe=request.timeframe,
+                expected_timestamps=expected_timestamps,
+                duration=duration,
+                cause=exc,
+            )
 
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError(
@@ -143,7 +160,7 @@ class MarketDataService:
             )
 
         bars = self._cache.load(
-            exchange=request.exchange.lower(),
+            exchange=exchange,
             symbol=request.symbol,
             timeframe=request.timeframe,
             start_time=request.start_time,
@@ -154,6 +171,14 @@ class MarketDataService:
             raise ValueError(
                 "No market data found in cache after loading."
             )
+
+        self._raise_if_cache_incomplete(
+            exchange=exchange,
+            symbol=request.symbol,
+            timeframe=request.timeframe,
+            expected_timestamps=expected_timestamps,
+            duration=duration,
+        )
 
         return bars
 
@@ -394,6 +419,54 @@ class MarketDataService:
             downloaded_bars.extend(bars)
 
         return downloaded_bars
+
+    def _raise_if_cache_incomplete(
+        self,
+        exchange: str,
+        symbol: str,
+        timeframe: str,
+        expected_timestamps: list[datetime],
+        duration: timedelta,
+        cause: Exception | None = None,
+    ) -> None:
+        """Raise an error if the cache does not cover all expected candles."""
+
+        cached_timestamps = self._cache.get_cached_timestamps(
+            exchange=exchange,
+            symbol=symbol,
+            timeframe=timeframe,
+            start_time=expected_timestamps[0],
+            end_time=expected_timestamps[-1] + duration,
+        )
+
+        expected_timestamp_ms = {
+            int(timestamp.timestamp() * 1000)
+            for timestamp in expected_timestamps
+        }
+
+        missing_timestamps = (
+            expected_timestamp_ms - cached_timestamps
+        )
+
+        if not missing_timestamps:
+            return
+
+        first_missing = datetime.fromtimestamp(
+            min(missing_timestamps) / 1000,
+            tz=timezone.utc,
+        )
+
+        error = RuntimeError(
+            "Unable to obtain complete market data, "
+            "and the cache is incomplete. "
+            f"Missing {len(missing_timestamps)} candles. "
+            f"First missing candle: {first_missing.isoformat()}."
+        )
+
+        if cause is not None:
+            raise error from cause
+
+        raise error
 
     @staticmethod
     def _floor_timestamp(

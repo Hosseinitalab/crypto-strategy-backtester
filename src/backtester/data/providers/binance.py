@@ -6,7 +6,10 @@ import math
 
 from threading import Event
 from backtester.data.models import Bar, MarketDataRequest
-from backtester.data.providers.base import BaseDataProvider
+from backtester.data.providers.base import (
+    BaseDataProvider,
+    DataProviderConnectionError,
+)
 
 
 class BinanceDataProvider(BaseDataProvider):
@@ -148,9 +151,11 @@ class BinanceDataProvider(BaseDataProvider):
 
                 time.sleep(delay)
 
-            except requests.RequestException:
+            except requests.RequestException as exc:
                 if attempt == self._max_retries:
-                    raise
+                    raise DataProviderConnectionError(
+                        f"Binance connection failed: {exc}"
+                    ) from exc
 
                 delay = min(2 ** attempt, 60.0)
                 time.sleep(delay)
