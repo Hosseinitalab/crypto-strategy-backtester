@@ -126,6 +126,7 @@ class BacktestingPage(QWidget):
         market_data_group = QGroupBox("Market Data")
         self.market_data_group = market_data_group
         form_layout = QFormLayout(market_data_group)
+        self.market_data_form_layout = form_layout
 
         self.data_source_combo = QComboBox()
         self.data_source_combo.addItems([
@@ -192,7 +193,13 @@ class BacktestingPage(QWidget):
         form_layout.addRow("Timeframe:", self.timeframe_combo)
         form_layout.addRow("Start Date:", self.start_date_edit)
         form_layout.addRow("End Date:", self.end_date_edit)
-        form_layout.addRow("CSV File:", self.csv_file_widget)
+        self.market_data_form_layout.addRow(
+            "CSV File:",
+            self.csv_file_widget,
+        )
+        self.csv_file_row = (
+            self.market_data_form_layout.rowCount() - 1
+        )
 
         self.csv_info_label = QLabel(
             "No CSV file selected."
@@ -200,9 +207,12 @@ class BacktestingPage(QWidget):
         self.csv_info_label.setObjectName("csvInfoLabel")
         self.csv_info_label.setWordWrap(True)
 
-        form_layout.addRow(
+        self.market_data_form_layout.addRow(
             "File Information:",
             self.csv_info_label,
+        )
+        self.csv_info_row = (
+            self.market_data_form_layout.rowCount() - 1
         )
 
         content_layout.addWidget(market_data_group)
@@ -308,9 +318,10 @@ class BacktestingPage(QWidget):
         # --------------------------------------------------
         # 3. Risk & Capital
         # --------------------------------------------------
-        risk_group = QGroupBox("Risk & Capital")
+        risk_group = QGroupBox("Risk && Capital")
         self.risk_group = risk_group
         risk_layout = QFormLayout(risk_group)
+        self.risk_form_layout = risk_layout
 
         self.margin_mode_combo = QComboBox()
         self.margin_mode_combo.addItems([
@@ -425,19 +436,30 @@ class BacktestingPage(QWidget):
         self.withdrawal_safety_buffer_value_spin.setDecimals(2)
         self.withdrawal_safety_buffer_value_spin.setValue(0.0)
 
+        self.withdrawal_safety_buffer_value_row = (
+            risk_layout.rowCount()
+        )
         risk_layout.addRow(
             "Withdrawal Safety Buffer Value:",
             self.withdrawal_safety_buffer_value_spin,
         )
 
+        self.withdrawal_safety_buffer_mode_row = (
+            risk_layout.rowCount()
+        )
         risk_layout.addRow(
             "Withdrawal Safety Buffer Mode:",
             self.withdrawal_safety_buffer_mode_combo,
         )
 
+        self.withdrawal_policy_row = risk_layout.rowCount()
         risk_layout.addRow(
             "Withdrawal Policy:",
             self.withdrawal_policy_combo,
+        )
+
+        self.initial_cross_margin_allocation_row = (
+            risk_layout.rowCount()
         )
 
         risk_layout.addRow(
@@ -602,7 +624,15 @@ class BacktestingPage(QWidget):
     def _on_data_source_changed(self, source: str) -> None:
         is_csv = source == "CSV"
 
-        self.csv_file_widget.setVisible(is_csv)
+        self.market_data_form_layout.setRowVisible(
+            self.csv_file_row,
+            is_csv,
+        )
+        self.market_data_form_layout.setRowVisible(
+            self.csv_info_row,
+            is_csv,
+        )
+
         self.exchange_input.setEnabled(not is_csv)
 
         if is_csv:
@@ -644,17 +674,21 @@ class BacktestingPage(QWidget):
     def _on_margin_mode_changed(self, margin_mode: str) -> None:
         is_cross = margin_mode == "Cross"
 
-        self.initial_cross_margin_allocation_spin.setEnabled(
-            is_cross
+        self.risk_form_layout.setRowVisible(
+            self.initial_cross_margin_allocation_row,
+            is_cross,
         )
-        self.withdrawal_policy_combo.setEnabled(
-            is_cross
+        self.risk_form_layout.setRowVisible(
+            self.withdrawal_policy_row,
+            is_cross,
         )
-        self.withdrawal_safety_buffer_mode_combo.setEnabled(
-            is_cross
+        self.risk_form_layout.setRowVisible(
+            self.withdrawal_safety_buffer_mode_row,
+            is_cross,
         )
-        self.withdrawal_safety_buffer_value_spin.setEnabled(
-            is_cross
+        self.risk_form_layout.setRowVisible(
+            self.withdrawal_safety_buffer_value_row,
+            is_cross,
         )
 
     def _on_withdrawal_safety_buffer_mode_changed(

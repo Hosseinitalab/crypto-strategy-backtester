@@ -87,17 +87,33 @@ def test_cross_margin_controls_follow_margin_mode(
     ]
 
     # Isolated mode
-    assert all(not control.isEnabled() for control in cross_controls)
+    cross_rows = [
+        page.initial_cross_margin_allocation_row,
+        page.withdrawal_policy_row,
+        page.withdrawal_safety_buffer_mode_row,
+        page.withdrawal_safety_buffer_value_row,
+    ]
+
+    assert all(
+        not page.risk_form_layout.isRowVisible(row)
+        for row in cross_rows
+    )
 
     # Cross mode
     page.margin_mode_combo.setCurrentText("Cross")
 
-    assert all(control.isEnabled() for control in cross_controls)
+    assert all(
+        page.risk_form_layout.isRowVisible(row)
+        for row in cross_rows
+    )
 
     # Back to Isolated mode
     page.margin_mode_combo.setCurrentText("Isolated")
 
-    assert all(not control.isEnabled() for control in cross_controls)
+    assert all(
+        not page.risk_form_layout.isRowVisible(row)
+        for row in cross_rows
+    )
 
 
 def test_withdrawal_safety_buffer_mode_updates_range_and_suffix(
