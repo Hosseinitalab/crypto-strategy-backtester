@@ -11,6 +11,9 @@ dependencies = [
     "requests>=2.31.0",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest-qt>=4.4",]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 

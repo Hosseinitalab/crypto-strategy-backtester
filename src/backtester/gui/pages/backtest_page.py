@@ -4,6 +4,7 @@ from backtester.data.providers.csv import CSVDataProvider
 from backtester.gui.workers.backtest_worker import BacktestWorker
 from backtester.gui.workers.csv_info_worker import CSVInfoWorker
 from backtester.persistence.history_store import BacktestHistoryStore
+from backtester.portfolio.models import MarginMode
 from PyQt6.QtCore import (
     QDate,
     pyqtSignal,
@@ -311,6 +312,41 @@ class BacktestingPage(QWidget):
         self.risk_group = risk_group
         risk_layout = QFormLayout(risk_group)
 
+        self.margin_mode_combo = QComboBox()
+        self.margin_mode_combo.addItems([
+            "Isolated",
+            "Cross",
+        ])
+
+        risk_layout.addRow(
+            "Margin Mode:",
+            self.margin_mode_combo,
+        )
+
+        self.maintenance_margin_spin = QDoubleSpinBox()
+        self.maintenance_margin_spin.setRange(0.0, 99.99)
+        self.maintenance_margin_spin.setDecimals(2)
+        self.maintenance_margin_spin.setSingleStep(0.1)
+        self.maintenance_margin_spin.setValue(0.5)
+        self.maintenance_margin_spin.setSuffix("%")
+
+        risk_layout.addRow(
+            "Maintenance Margin Rate:",
+            self.maintenance_margin_spin,
+        )
+
+        self.liquidation_fee_spin = QDoubleSpinBox()
+        self.liquidation_fee_spin.setRange(0.0, 99.99)
+        self.liquidation_fee_spin.setDecimals(2)
+        self.liquidation_fee_spin.setSingleStep(0.1)
+        self.liquidation_fee_spin.setValue(0.5)
+        self.liquidation_fee_spin.setSuffix("%")
+
+        risk_layout.addRow(
+            "Liquidation Fee Rate:",
+            self.liquidation_fee_spin,
+        )
+
         self.initial_balance_spin = QDoubleSpinBox()
         self.initial_balance_spin.setRange(
             1.0,
@@ -350,6 +386,63 @@ class BacktestingPage(QWidget):
         risk_layout.addRow(
             "Initial Balance:",
             self.initial_balance_spin,
+        )
+        self.initial_cross_margin_allocation_spin = QDoubleSpinBox()
+        self.initial_cross_margin_allocation_spin.setRange(
+            0.0,
+            self.initial_balance_spin.value(),
+        )
+        self.initial_cross_margin_allocation_spin.setMaximum(
+            self.initial_balance_spin.value()
+        )
+        self.initial_cross_margin_allocation_spin.setValue(0.0)
+        self.initial_cross_margin_allocation_spin.setDecimals(2)
+
+        self.withdrawal_policy_combo = QComboBox()
+        self.withdrawal_policy_combo.addItem(
+            "Conservative",
+            "conservative",
+        )
+        self.withdrawal_policy_combo.addItem(
+            "Maintenance Only",
+            "maintenance_only",
+        )
+        self.withdrawal_safety_buffer_mode_combo = QComboBox()
+        self.withdrawal_safety_buffer_mode_combo.addItem(
+            "Fixed Amount",
+            "fixed",
+        )
+        self.withdrawal_safety_buffer_mode_combo.addItem(
+            "Percentage",
+            "percentage",
+        )
+
+        self.withdrawal_safety_buffer_value_spin = QDoubleSpinBox()
+        self.withdrawal_safety_buffer_value_spin.setRange(
+            0.0,
+            1_000_000_000.0,
+        )
+        self.withdrawal_safety_buffer_value_spin.setDecimals(2)
+        self.withdrawal_safety_buffer_value_spin.setValue(0.0)
+
+        risk_layout.addRow(
+            "Withdrawal Safety Buffer Value:",
+            self.withdrawal_safety_buffer_value_spin,
+        )
+
+        risk_layout.addRow(
+            "Withdrawal Safety Buffer Mode:",
+            self.withdrawal_safety_buffer_mode_combo,
+        )
+
+        risk_layout.addRow(
+            "Withdrawal Policy:",
+            self.withdrawal_policy_combo,
+        )
+
+        risk_layout.addRow(
+            "Initial Cross Margin Allocation:",
+            self.initial_cross_margin_allocation_spin,
         )
         risk_layout.addRow(
             "Risk per Trade:",
@@ -486,11 +579,20 @@ class BacktestingPage(QWidget):
         self._on_stop_loss_changed(
             self.stop_loss_combo.currentText()
         )
+        self._on_margin_mode_changed(
+            self.margin_mode_combo.currentText()
+        )
+        self._on_withdrawal_safety_buffer_mode_changed(
+            self.withdrawal_safety_buffer_mode_combo.currentText()
+        )
 
         self.scroll_area.setWidget(self.scroll_content)
 
     def _connect_signals(self) -> None:
         self.data_source_combo.currentTextChanged.connect(self._on_data_source_changed)
+        self.margin_mode_combo.currentTextChanged.connect(self._on_margin_mode_changed)
+        self.withdrawal_safety_buffer_mode_combo.currentTextChanged.connect(self._on_withdrawal_safety_buffer_mode_changed)
+        self.initial_balance_spin.valueChanged.connect(self.initial_cross_margin_allocation_spin.setMaximum)
         self.browse_button.clicked.connect(self._browse_csv_file)
         self.strategy_combo.currentTextChanged.connect(self._on_strategy_changed)
         self.stop_loss_combo.currentTextChanged.connect(self._on_stop_loss_changed)
@@ -538,6 +640,41 @@ class BacktestingPage(QWidget):
 
         elif stop_loss_type == "ATR Based":
             self.stop_loss_parameters_stack.setCurrentIndex(1)
+
+    def _on_margin_mode_changed(self, margin_mode: str) -> None:
+        is_cross = margin_mode == "Cross"
+
+        self.initial_cross_margin_allocation_spin.setEnabled(
+            is_cross
+        )
+        self.withdrawal_policy_combo.setEnabled(
+            is_cross
+        )
+        self.withdrawal_safety_buffer_mode_combo.setEnabled(
+            is_cross
+        )
+        self.withdrawal_safety_buffer_value_spin.setEnabled(
+            is_cross
+        )
+
+    def _on_withdrawal_safety_buffer_mode_changed(
+        self,
+        mode: str,
+    ) -> None:
+        is_percentage = mode == "Percentage"
+
+        if is_percentage:
+            self.withdrawal_safety_buffer_value_spin.setRange(
+                0.0,
+                99.99,
+            )
+            self.withdrawal_safety_buffer_value_spin.setSuffix("%")
+        else:
+            self.withdrawal_safety_buffer_value_spin.setRange(
+                0.0,
+                1_000_000_000.0,
+            )
+            self.withdrawal_safety_buffer_value_spin.setSuffix("")
 
     def _on_run_clicked(self) -> None:
 
@@ -685,19 +822,53 @@ class BacktestingPage(QWidget):
         )
 
     def _build_backtest_config(self) -> BacktestConfig:
+        margin_mode = (
+            MarginMode.ISOLATED
+            if self.margin_mode_combo.currentText() == "Isolated"
+            else MarginMode.CROSS
+        )
+
+        safety_buffer_mode = (
+            self.withdrawal_safety_buffer_mode_combo.currentData()
+        )
+
+        safety_buffer_value = (
+            self.withdrawal_safety_buffer_value_spin.value()
+        )
+
+        if safety_buffer_mode == "percentage":
+            safety_buffer_value /= 100
+
         return BacktestConfig(
             initial_balance=self.initial_balance_spin.value(),
-            risk_percentage=(
-                self.risk_percentage_spin.value() / 100
+            initial_cross_margin_allocation=(
+                self.initial_cross_margin_allocation_spin.value()
+                if margin_mode == MarginMode.CROSS
+                else 0.0
             ),
             long_leverage=self.long_leverage_spin.value(),
             short_leverage=self.short_leverage_spin.value(),
+            risk_percentage=(
+                self.risk_percentage_spin.value() / 100
+            ),
             commission_rate=(
                 self.commission_spin.value() / 100
             ),
             slippage_rate=(
                 self.slippage_spin.value() / 100
             ),
+            margin_mode=margin_mode,
+            maintenance_margin_rate=(
+                self.maintenance_margin_spin.value() / 100
+            ),
+            liquidation_fee_rate=(
+                self.liquidation_fee_spin.value() / 100
+            ),
+            withdrawal_policy=(
+                self.withdrawal_policy_combo.currentData()
+            ),
+            withdrawal_safety_buffer_mode=safety_buffer_mode,
+            withdrawal_safety_buffer_value=safety_buffer_value,
             group_id="gui_backtest",
         )
 

@@ -133,6 +133,7 @@ class MarketDataService:
         self._fetch_missing_ranges(
             request=request,
             missing_ranges=missing_ranges,
+            progress_callback=progress_callback,
             cancel_event=cancel_event,
         )
 
@@ -165,6 +166,12 @@ class MarketDataService:
 
         if not isinstance(request, MarketDataRequest):
             raise TypeError("request must be a MarketDataRequest")
+
+        if not isinstance(bars, (list, tuple)):
+            raise TypeError("bars must be a list or tuple")
+
+        if not all(isinstance(bar, Bar) for bar in bars):
+            raise TypeError("bars must contain only Bar objects")
 
         duration = TimeframeConverter.to_duration(request.timeframe)
 

@@ -556,6 +556,51 @@ class TestAccountMarginEngineCalculations:
                 market_price=0.0,
             )
 
+    def test_snapshot_without_position_and_zero_balance(self):
+        engine = self.create_engine()
+
+        snapshot = engine.calculate_snapshot(
+            pool_balance=0.0,
+            position=None,
+            market_price=None,
+        )
+
+        assert snapshot.balance == 0.0
+        assert snapshot.equity == 0.0
+        assert snapshot.free_margin == 0.0
+        assert snapshot.margin_ratio == float("inf")
+        assert snapshot.liquidation_price is None
+
+    def test_snapshot_with_zero_equity(self):
+        engine = self.create_engine()
+        position = self.create_position(PositionSide.LONG)
+
+        snapshot = engine.calculate_snapshot(
+            pool_balance=3000.0,
+            position=position,
+            market_price=20000.0,
+        )
+
+        assert snapshot.unrealized_pnl == pytest.approx(-3000.0)
+        assert snapshot.equity == pytest.approx(0.0)
+        assert snapshot.margin_ratio == float("inf")
+        assert snapshot.liquidation_price is not None
+
+    def test_snapshot_with_negative_equity(self):
+        engine = self.create_engine()
+        position = self.create_position(PositionSide.LONG)
+
+        snapshot = engine.calculate_snapshot(
+            pool_balance=3000.0,
+            position=position,
+            market_price=10000.0,
+        )
+
+        assert snapshot.unrealized_pnl == pytest.approx(-4000.0)
+        assert snapshot.equity == pytest.approx(-1000.0)
+        assert snapshot.margin_ratio == float("inf")
+        assert snapshot.liquidation_price is not None
+
     def test_calculate_equity_rejects_non_numeric_unrealized_pnl(self):
         engine = self.create_engine()
 
@@ -652,4 +697,16 @@ class TestAccountMarginEngineCalculations:
             engine.calculate_free_margin(
                 equity="1000",
                 used_margin=100.0,
+            )
+
+    def test_calculate_free_margin_with_overflow(self):
+        engine = self.create_engine()
+
+        with pytest.raises(
+            InvalidParameterError,
+            match="free margin calculation produced a non-finite result",
+        ):
+            engine.calculate_free_margin(
+                equity=-1.7e308,
+                used_margin=1.7e308,
             )
